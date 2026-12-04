@@ -1,0 +1,52 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isParticipant(conversationData) {
+      return isSignedIn() && request.auth.uid in conversationData.participantUids;
+    }
+
+    // Private conversations: accessible ONLY to authorized participants
+    match /conversations/{conversationId} {
+      allow read: if isParticipant(resource.data);
+
+      // Conversations are created by the backend Admin SDK upon mutual connection acceptance.
+      // Participants may only update lastMessage metadata or their own typing/read state.
+      allow create: if false;
+      allow update: if isParticipant(resource.data)
+        && request.resource.data.participantUids == resource.data.participantUids
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['lastMessage', 'lastMessageAt', 'typing', 'unreadCounts', 'updatedAt']);
+      allow delete: if false;
+
+      // Messages subcollection
+      match /messages/{messageId} {
+        allow read: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids;
+
+        allow create: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids
+          && request.resource.data.senderUid == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 4000;
+
+        // Allow recipient to mark message as read
+        allow update: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy']);
+
+        allow delete: if false;
+      }
+    }
+
+    // Online presence: users can write only their own presence; signed-in users can read if showOnlineStatus is true
+    match /presence/{uid} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || resource.data.visible == true);
+      allow write: if isSignedIn() && request.auth.uid == uid;
+    }
+  }
+}
