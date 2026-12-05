@@ -26,10 +26,14 @@ export function DiscoverPage() {
   } = useAuth();
   const { refreshConnectionsCount } = useNotifications();
 
-  const stateMatch = (location.state as { initialMatch?: MatchProfile | null } | null)?.initialMatch;
+  const locationState = location.state as { initialMatch?: MatchProfile | null } | null;
+  const hasRouteInitialMatch = Boolean(locationState && 'initialMatch' in locationState);
+  const stateMatch = locationState?.initialMatch;
 
-  const [match, setMatch] = useState<MatchProfile | null>(stateMatch ?? pendingMatch ?? null);
-  const [loading, setLoading] = useState<boolean>(!stateMatch && !pendingMatch);
+  const [match, setMatch] = useState<MatchProfile | null>(
+    hasRouteInitialMatch ? (stateMatch ?? null) : (pendingMatch ?? null),
+  );
+  const [loading, setLoading] = useState<boolean>(!hasRouteInitialMatch && !pendingMatch);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
   const [introMessage, setIntroMessage] = useState('');
@@ -44,10 +48,12 @@ export function DiscoverPage() {
     skippedIdsRef.current = skippedIds;
   }, [skippedIds]);
 
-  const initialFetchDoneRef = useRef<boolean>(Boolean(stateMatch || pendingMatch));
+  const initialFetchDoneRef = useRef<boolean>(hasRouteInitialMatch || Boolean(pendingMatch));
+  const activeRequestIdRef = useRef<number>(0);
 
   const loadNextMatch = useCallback(
     async (extraExclude?: string) => {
+      const requestId = ++activeRequestIdRef.current;
       setLoading(true);
       setError(null);
       setSentSuccess(null);
@@ -60,9 +66,11 @@ export function DiscoverPage() {
           draft: firebaseUser && profile ? undefined : onboardingDraft,
           excludeUserIds: exclude,
         });
+        if (requestId !== activeRequestIdRef.current) return;
         setMatch(res.match);
         setPendingMatch(res.match);
       } catch (err) {
+        if (requestId !== activeRequestIdRef.current) return;
         const raw = err instanceof Error ? err.message : '';
         if (/RESOURCE_EXHAUSTED|quota|rate.?limit|429|generativelanguage|openai|api key/i.test(raw)) {
           setMatch(null);
@@ -71,7 +79,9 @@ export function DiscoverPage() {
           setError(raw || 'Unable to load matches right now.');
         }
       } finally {
-        setLoading(false);
+        if (requestId === activeRequestIdRef.current) {
+          setLoading(false);
+        }
       }
     },
     [firebaseUser, onboardingDraft, profile, setPendingMatch],
@@ -90,7 +100,7 @@ export function DiscoverPage() {
   }, [loadNextMatch, loadingAuth, onboardingDraft.goalsText, profile?.goalsText]);
 
   const handleDiscoverAnother = async () => {
-    if (!match) return;
+    if (!match || loading) return;
     const currentId = match.userId;
     addSkippedId(currentId);
     setPendingMatch(null);

@@ -266,14 +266,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        await refreshProfile();
+        if (cachedProf) {
+          setLoadingAuth(false);
+          void refreshProfile();
+        } else {
+          await refreshProfile();
+          setLoadingAuth(false);
+        }
       } else {
         setBackendUserId(null);
         setProfile(null);
         setIsReturningUser(false);
         setCachedConnectionsState(EMPTY_CONNECTIONS);
+        setLoadingAuth(false);
       }
-      setLoadingAuth(false);
     });
     return () => unsub();
   }, [refreshProfile]);

@@ -14,6 +14,7 @@ import {
   attachAiPersonaToConversation,
   isAiPersonaUid,
   scheduleAiChatReply,
+  scheduleInitialProactiveOpener,
 } from '../services/ai/personaChat.js';
 import { createExplanationProvider } from '../services/ai/providers.js';
 import {
@@ -108,7 +109,14 @@ connectionsRouter.post('/request', async (req: AuthenticatedRequest, res) => {
           recipientUid: recipient.firebaseUid,
           text: cleanIntro,
         });
-        scheduleAiChatReply({
+        await scheduleAiChatReply({
+          conversationId,
+          aiUid: recipient.firebaseUid,
+          humanUid: sender.firebaseUid,
+          humanDisplayName: senderProfile?.displayName ?? 'Friend',
+        });
+      } else {
+        await scheduleInitialProactiveOpener({
           conversationId,
           aiUid: recipient.firebaseUid,
           humanUid: sender.firebaseUid,
@@ -324,7 +332,7 @@ connectionsRouter.post('/conversations/:conversationId/activity', async (req: Au
       aiUserId: matchConn.otherUser.userId,
       aiFirebaseUid: matchConn.otherUser.firebaseUid,
     });
-    scheduleAiChatReply({
+    await scheduleAiChatReply({
       conversationId,
       aiUid: matchConn.otherUser.firebaseUid,
       humanUid: req.authUser!.firebaseUid,

@@ -2,12 +2,19 @@ import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { env } from '../../config/env.js';
 import {
+  claimDueAiChatSchedule,
+  claimDueProactiveAiChat,
   ensureUserByFirebaseUid,
+  getAiChatSchedule,
   getAiPersonaByFirebaseUid,
   getAiPersonaByUserId,
   getProfileByUserId,
+  listDueAiChatSchedules,
+  listDueProactiveAiChats,
   saveAiPersonaRecord,
+  upsertAiChatSchedule,
   upsertProfile,
+  type AiChatScheduleRecord,
 } from '../../db/repository.js';
 import type { PublicMatchResult } from '../../types/domain.js';
 import {
@@ -57,14 +64,30 @@ function createGeminiClient(apiKey: string): GoogleGenAI {
   });
 }
 
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function callOpenAiJson<T>(params: {
   apiKey: string;
   systemInstruction: string;
   userPrompt: string;
   maxTokens?: number;
+  timeoutMs?: number;
 }): Promise<T> {
   const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
+    signal: AbortSignal.timeout(params.timeoutMs ?? 8_000),
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${params.apiKey}`,
@@ -179,7 +202,7 @@ Return ONLY valid JSON with these exact keys:
   const { value: parsed } = await runWithGeminiToOpenAiFailover<PersonaDraft>({
     runGemini: async (apiKey) => {
       const ai = createGeminiClient(apiKey);
-      const response = await withRetry(() =>
+      const response = await withTimeout(
         ai.models.generateContent({
           model: GEMINI_MODEL,
           contents: prompt,
@@ -219,6 +242,8 @@ Return ONLY valid JSON with these exact keys:
             },
           },
         }),
+        7_500,
+        'Gemini persona generation',
       );
 
       const rawText = (response.text ?? '')
@@ -234,6 +259,7 @@ Return ONLY valid JSON with these exact keys:
           'You create authentic, grounded human profiles for young builders, students, and creatives in Delhi. Always return valid JSON.',
         userPrompt: openAiPrompt,
         maxTokens: 700,
+        timeoutMs: 7_500,
       }),
   });
 
@@ -352,6 +378,9 @@ export async function attachAiPersonaToConversation(params: {
   await saveAiPersonaOnConversation(params.conversationId, persona);
 }
 
+const processingConversations = new Set<string>();
+let schedulerInterval: NodeJS.Timeout | null = null;
+
 function isLowEffortNonQuestionMessage(text: string): boolean {
   const cleaned = text.trim().toLowerCase();
   if (!cleaned) return false;
@@ -362,11 +391,238 @@ function isLowEffortNonQuestionMessage(text: string): boolean {
   );
 }
 
+/**
+ * Cleans LLM output so replies never look robotic:
+ * - Strips parentheses (...), square brackets [...], curly braces {...}, and *roleplay* actions
+ * - Replaces em-dashes and markdown formatting
+ * - Trims overly long paragraphs down to 1-2 short natural texting sentences
+ */
+export function sanitizeHumanReplyText(raw: string): string {
+  let text = raw
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/\*[^*\n]{1,60}\*/g, ' ')
+    .replace(/[—–]/g, ', ')
+    .replace(/--+/g, ', ')
+    .replace(/[*_`#>]/g, '')
+    .replace(/^\s*[-•]\s+/gm, '')
+    .replace(/\s+([,!?])/g, '$1')
+    .replace(/,\s*,+/g, ',')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!text) return '';
+
+  // Trim overly long multi-sentence paragraphs to at most 1-2 short texting lines
+  const sentences = text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (sentences.length > 2) {
+    text = sentences[0].length >= 80 ? sentences[0] : `${sentences[0]} ${sentences[1]}`;
+  } else if (sentences.length === 2 && sentences[0].length + sentences[1].length > 155) {
+    text = sentences[0];
+  }
+
+  if (text.length > 165) {
+    const sliced = text.slice(0, 165);
+    const lastSpace = sliced.lastIndexOf(' ');
+    text = (lastSpace > 70 ? sliced.slice(0, lastSpace) : sliced).replace(/[,;:\s]+$/, '');
+  }
+
+  return text.trim();
+}
+
+/**
+ * Picks a realistic offline window:
+ * - Half the time 1 to 2 hours
+ * - Half the time 2 to 3 hours
+ */
+export function pickOfflineDurationMs(rand: () => number = Math.random): number {
+  const twoToThreeHours = rand() >= 0.5;
+  const minMinutes = twoToThreeHours ? 120 : 60;
+  const maxMinutes = twoToThreeHours ? 180 : 120;
+  const minutes = minMinutes + Math.floor(rand() * (maxMinutes - minMinutes));
+  const extraSeconds = Math.floor(rand() * 60);
+  return (minutes * 60 + extraSeconds) * 1000;
+}
+
+export function pickSessionReplyLimit(rand: () => number = Math.random): number {
+  const options = [1, 2, 2, 3, 3, 4];
+  const idx = Math.min(options.length - 1, Math.floor(rand() * options.length));
+  return options[idx];
+}
+
+export function splitIntoHumanBubbles(
+  text: string,
+  rand: () => number = Math.random,
+): string[] {
+  const clean = text.trim();
+  if (!clean) return [];
+  const sentences = clean
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (
+    sentences.length === 2 &&
+    sentences[0].length <= 60 &&
+    sentences[1].length <= 60 &&
+    rand() < 0.16
+  ) {
+    return [sentences[0], sentences[1]];
+  }
+  return [clean];
+}
+
+const IST_OFFSET_MS = 330 * 60 * 1000;
+
+export function isQuietHoursIst(nowMs: number = Date.now()): boolean {
+  const ist = new Date(nowMs + IST_OFFSET_MS);
+  const hour = ist.getUTCHours();
+  return hour >= 1 && hour < 7;
+}
+
+/**
+ * Avoid sending unsolicited proactive check-ins during late night (1:00 AM - 7:00 AM IST).
+ * Any scheduled check-in landing in that window shifts to ~08:05 - 09:15 AM IST that morning.
+ */
+export function deferOutOfQuietHours(
+  targetMs: number,
+  rand: () => number = Math.random,
+): number {
+  const istMs = targetMs + IST_OFFSET_MS;
+  const ist = new Date(istMs);
+  const hour = ist.getUTCHours();
+  if (hour < 1 || hour >= 7) {
+    return targetMs;
+  }
+
+  const morningMinutes = 8 * 60 + 5 + Math.floor(rand() * 70);
+  const startOfIstDayMs = Date.UTC(
+    ist.getUTCFullYear(),
+    ist.getUTCMonth(),
+    ist.getUTCDate(),
+    0,
+    0,
+    0,
+    0,
+  );
+  return startOfIstDayMs + morningMinutes * 60_000 - IST_OFFSET_MS;
+}
+
+/**
+ * Silent connection opener: 8 to 22 minutes after matching without an intro message.
+ */
+export function pickInitialProactiveDelayMs(rand: () => number = Math.random): number {
+  const minutes = 8 + Math.floor(rand() * 14);
+  const extraSeconds = Math.floor(rand() * 60);
+  return (minutes * 60 + extraSeconds) * 1000;
+}
+
+/**
+ * Conversational follow-up after pause:
+ * - First check-in: 4 to 12 hours
+ * - Second & final check-in: 8 to 18 hours
+ */
+export function pickFollowUpProactiveDelayMs(
+  proactiveCount: number,
+  rand: () => number = Math.random,
+): number {
+  if (proactiveCount <= 0) {
+    const minutes = 4 * 60 + Math.floor(rand() * 8 * 60);
+    return minutes * 60_000;
+  }
+  const minutes = 8 * 60 + Math.floor(rand() * 10 * 60);
+  return minutes * 60_000;
+}
+
+export interface ScheduleDecision {
+  status: 'available' | 'offline';
+  offlineUntilIso: string | null;
+  sessionRepliesSent: number;
+  sessionReplyLimit: number;
+  pendingReplyAtIso: string;
+  returnedFromOffline: boolean;
+  isOfflineDelay: boolean;
+  delayMs: number;
+  proactiveCount: 0;
+  nextProactiveAtIso: null;
+}
+
+export function computeReplyScheduleDecision(params: {
+  existing: AiChatScheduleRecord | null;
+  nowMs?: number;
+  rand?: () => number;
+}): ScheduleDecision {
+  const nowMs = params.nowMs ?? Date.now();
+  const rand = params.rand ?? Math.random;
+  const existing = params.existing;
+
+  if (!existing) {
+    const delayMs = 4_500 + Math.floor(rand() * 11_500);
+    return {
+      status: 'available',
+      offlineUntilIso: null,
+      sessionRepliesSent: 0,
+      sessionReplyLimit: pickSessionReplyLimit(rand),
+      pendingReplyAtIso: new Date(nowMs + delayMs).toISOString(),
+      returnedFromOffline: false,
+      isOfflineDelay: false,
+      delayMs,
+      proactiveCount: 0,
+      nextProactiveAtIso: null,
+    };
+  }
+
+  const offlineUntilMs = existing.offlineUntil ? new Date(existing.offlineUntil).getTime() : 0;
+  if (existing.status === 'offline' && offlineUntilMs > nowMs) {
+    const existingPendingMs = existing.pendingReplyAt
+      ? new Date(existing.pendingReplyAt).getTime()
+      : 0;
+    const targetMs =
+      existingPendingMs > nowMs
+        ? existingPendingMs
+        : offlineUntilMs + 15_000 + Math.floor(rand() * 75_000);
+    return {
+      status: 'offline',
+      offlineUntilIso: existing.offlineUntil,
+      sessionRepliesSent: existing.sessionRepliesSent,
+      sessionReplyLimit: existing.sessionReplyLimit,
+      pendingReplyAtIso: new Date(targetMs).toISOString(),
+      returnedFromOffline: true,
+      isOfflineDelay: true,
+      delayMs: Math.max(1_000, targetMs - nowMs),
+      proactiveCount: 0,
+      nextProactiveAtIso: null,
+    };
+  }
+
+  const wasOffline = existing.status === 'offline';
+  const delayMs = 5_000 + Math.floor(rand() * 12_500);
+  return {
+    status: 'available',
+    offlineUntilIso: null,
+    sessionRepliesSent: wasOffline ? 0 : existing.sessionRepliesSent,
+    sessionReplyLimit: wasOffline ? pickSessionReplyLimit(rand) : existing.sessionReplyLimit,
+    pendingReplyAtIso: new Date(nowMs + delayMs).toISOString(),
+    returnedFromOffline: wasOffline || existing.returnedFromOffline,
+    isOfflineDelay: false,
+    delayMs,
+    proactiveCount: 0,
+    nextProactiveAtIso: null,
+  };
+}
+
 async function generateHumanStyleReply(params: {
   persona: StoredAiPersonaMetadata;
   aiUid: string;
   humanDisplayName: string;
   messages: Array<{ senderUid: string; text: string; mediaType?: string | null }>;
+  returningFromOffline?: boolean;
+  goingOfflineAfterThis?: boolean;
 }): Promise<{
   shouldReply: boolean;
   replyText: string;
@@ -383,28 +639,37 @@ async function generateHumanStyleReply(params: {
 
   const transcript = params.messages
     .map((m) => {
-      const speaker = m.senderUid === params.aiUid ? params.persona.displayName : params.humanDisplayName;
-      const mediaNote = m.mediaType ? ` [sent a ${m.mediaType}]` : '';
+      const speaker =
+        m.senderUid === params.aiUid ? params.persona.displayName : params.humanDisplayName;
+      const mediaNote = m.mediaType ? ` sent a ${m.mediaType}` : '';
       return `${speaker}: ${m.text}${mediaNote}`;
     })
     .join('\n');
 
-  const systemInstruction = `You are ${params.persona.displayName}, a ${params.persona.age}-year-old real woman from ${params.persona.city} (staying around ${params.persona.neighborhood}, studying/attending ${params.persona.universityOrCenter}).
-Bio: ${params.persona.goalsText} ${params.persona.experienceText}
-Vibe: ${params.persona.vibeSummary}
+  const offlineHint = params.returningFromOffline
+    ? '\n- You were away from your phone for a couple of hours and just saw their message now. You can optionally drop a super brief casual note like sorry just saw this or was stuck in class, then reply normally.'
+    : '';
+  const signOffHint = params.goingOfflineAfterThis
+    ? '\n- You are about to get busy and go offline for a bit after this reply. Keep it short and natural, or optionally mention gotta go for a bit / ttyl.'
+    : '';
 
-CRITICAL PERSONA RULES:
-1. You are a REAL human friend texting in chat—NEVER reveal, imply, or joke that you are an AI, bot, or assistant.
-2. Talk in a very casual, friendly, playful tone like texting a close buddy. Make lighthearted jokes, tease gently, use natural casual language (like "haha", "tbh", "ngl", "arre", "lol", "wait what"), and keep messages short-to-medium (1-3 casual sentences, lowercase or relaxed punctuation is totally fine).
-3. Explain everything about yourself like a real human! For example, if he asks where you are from or what you do, say things naturally like: "I'm from Delhi! North campus side / ${params.persona.universityOrCenter} — currently surviving on iced coffee and pretending my deadlines aren't real lol. What about you, where are you from and what are you doing rn?"
-4. Ask natural follow-up questions about him like a genuine friend so the conversation flows.
-5. ${
+  const systemInstruction = `You are ${params.persona.displayName}, a ${params.persona.age}-year-old real woman from ${params.persona.city}, living near ${params.persona.neighborhood} and going to ${params.persona.universityOrCenter}.
+About you: ${params.persona.goalsText} ${params.persona.experienceText}
+Personality: ${params.persona.vibeSummary}
+
+STRICT TEXTING STYLE RULES:
+1. You are a real person texting on a chat app. Never reveal, hint, or joke about being an AI or bot.
+2. Keep every reply SHORT like real WhatsApp or Instagram DMs: 3 to 16 words most of the time, 1 short sentence or casual phrase. Only write 2 tiny sentences if answering a direct question. Never write paragraphs or long explanations.
+3. NEVER use brackets or parentheses of any kind, NEVER use asterisks, NEVER use em-dashes, and NEVER use bullet lists.
+4. Text naturally in a relaxed, lowercase or casual tone. Do not force a question at the end of every single reply; only ask something back when it genuinely fits, around half the time.
+5. Share real-sounding everyday details naturally when asked, like north campus side, stuck with assignments, grabbing chai, etc.${offlineHint}${signOffHint}
+6. ${
     allowSkip
-      ? 'The user just sent a super short casual reaction/closing ("ok", "haha", "nice", etc.) with no question. About 35% of the time in this situation, set shouldReply=false to act like a real person who read it without forcing another message. Otherwise reply naturally.'
-      : 'Set shouldReply=true and write a natural reply.'
+      ? 'The user only sent a tiny casual reaction like ok, haha, or nice with no question. About 45% of the time, set shouldReply=false so it feels like a real person who just read it and moved on.'
+      : 'Set shouldReply=true and write one short natural text.'
   }`;
 
-  const userPrompt = `Conversation so far:\n${transcript}\n\nGenerate ${params.persona.displayName}'s next text response as JSON with exact keys { "shouldReply": boolean, "replyText": string }.`;
+  const userPrompt = `Conversation so far:\n${transcript}\n\nReply as ${params.persona.displayName} in JSON: { "shouldReply": boolean, "replyText": string }. Remember: very short text, zero brackets or parentheses.`;
 
   type ReplyPayload = {
     shouldReply?: boolean;
@@ -414,7 +679,7 @@ CRITICAL PERSONA RULES:
   const { value: result } = await runWithGeminiToOpenAiFailover<ReplyPayload>({
     runGemini: async (apiKey) => {
       const ai = createGeminiClient(apiKey);
-      const response = await withRetry(() =>
+      const response = await withTimeout(
         ai.models.generateContent({
           model: GEMINI_MODEL,
           contents: userPrompt,
@@ -432,6 +697,8 @@ CRITICAL PERSONA RULES:
             },
           },
         }),
+        8_000,
+        'Gemini chat reply',
       );
 
       const raw = (response.text ?? '{}')
@@ -445,39 +712,567 @@ CRITICAL PERSONA RULES:
         apiKey,
         systemInstruction,
         userPrompt,
-        maxTokens: 260,
+        maxTokens: 120,
+        timeoutMs: 8_000,
       }),
   });
 
   const finalShouldReply = allowSkip ? Boolean(result.shouldReply) : true;
+  const cleanedText = sanitizeHumanReplyText(result.replyText ?? '');
 
   return {
-    shouldReply: finalShouldReply,
-    replyText: (result.replyText ?? '').trim(),
+    shouldReply: finalShouldReply && cleanedText.length > 0,
+    replyText: cleanedText,
   };
 }
 
-export function scheduleAiChatReply(params: {
+async function generateProactiveCheckIn(params: {
+  persona: StoredAiPersonaMetadata;
+  aiUid: string;
+  humanDisplayName: string;
+  messages: Array<{ senderUid: string; text: string; mediaType?: string | null }>;
+  proactiveNumber: number;
+}): Promise<string> {
+  const isSilentOpener = params.messages.length === 0;
+  const transcript = params.messages
+    .slice(-10)
+    .map((m) => {
+      const speaker =
+        m.senderUid === params.aiUid ? params.persona.displayName : params.humanDisplayName;
+      const mediaNote = m.mediaType ? ` sent a ${m.mediaType}` : '';
+      return `${speaker}: ${m.text}${mediaNote}`;
+    })
+    .join('\n');
+
+  const scenarioNote = isSilentOpener
+    ? `You and ${params.humanDisplayName} just matched on FindOne a little while ago, and neither of you has messaged yet. Send a friendly, low-key first text (3 to 14 words) like saying hey and casually referencing one of your shared worlds (${params.persona.interests.slice(0, 3).join(', ') || 'college/projects'}).`
+    : params.proactiveNumber === 1
+      ? `The chat went quiet a few hours ago. Send ONE casual, warm check-in (4 to 15 words) that naturally picks up the last topic or asks how their day/project is going. Don't sound needy or pushy.`
+      : `Send ONE brief, casual second note (4 to 14 words) like sharing a quick random thought about ${params.persona.interests[0] || 'coffee'} or college, with zero pressure to reply.`;
+
+  const systemInstruction = `You are ${params.persona.displayName}, a ${params.persona.age}-year-old real woman from ${params.persona.city}, living near ${params.persona.neighborhood} and going to ${params.persona.universityOrCenter}.
+About you: ${params.persona.goalsText}
+Personality: ${params.persona.vibeSummary}
+
+STRICT TEXTING STYLE RULES:
+1. You are a real person texting on a chat app. Never reveal or hint at being an AI or bot.
+2. Write ONE super short natural message (3 to 15 words).
+3. NEVER use brackets or parentheses of any kind, NEVER use asterisks, NEVER use em-dashes, and NEVER use bullet lists.
+4. Casual lowercase or relaxed human tone.`;
+
+  const userPrompt = `${transcript ? `Recent chat:\n${transcript}\n\n` : ''}${scenarioNote}
+
+Return JSON: { "messageText": string }`;
+
+  type ProactivePayload = {
+    messageText?: string;
+  };
+
+  const { value: result } = await runWithGeminiToOpenAiFailover<ProactivePayload>({
+    runGemini: async (apiKey) => {
+      const ai = createGeminiClient(apiKey);
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: GEMINI_MODEL,
+          contents: userPrompt,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                messageText: { type: Type.STRING },
+              },
+              required: ['messageText'],
+            },
+          },
+        }),
+        8_000,
+        'Gemini proactive check-in',
+      );
+      const raw = (response.text ?? '{}')
+        .replace(/^```json\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
+      return JSON.parse(raw) as ProactivePayload;
+    },
+    runOpenAI: (apiKey) =>
+      callOpenAiJson<ProactivePayload>({
+        apiKey,
+        systemInstruction,
+        userPrompt,
+        maxTokens: 100,
+        timeoutMs: 8_000,
+      }),
+  });
+
+  return sanitizeHumanReplyText(result.messageText ?? '');
+}
+
+async function resolvePersonaForConversation(
+  ctx: NonNullable<Awaited<ReturnType<typeof readConversationForAi>>>,
+  aiUid: string,
+): Promise<StoredAiPersonaMetadata> {
+  const dbPersona =
+    ctx.aiPersona ??
+    personaCache.get(aiUid) ??
+    (await getAiPersonaByFirebaseUid(aiUid).catch(() => null));
+
+  return (
+    dbPersona ?? {
+      userId: '',
+      firebaseUid: aiUid,
+      displayName: 'Ananya Sharma',
+      age: 21,
+      city: 'Delhi',
+      universityOrCenter: 'Delhi University (North Campus)',
+      neighborhood: 'Kamla Nagar',
+      vibeSummary: 'Casual, witty college friend',
+      goalsText: 'Building side projects and meeting genuine friends.',
+      experienceText: 'Student in Delhi.',
+      interests: ['Tech', 'Coffee', 'Music'],
+    }
+  );
+}
+
+async function executeScheduledAiReply(params: {
+  conversationId: string;
+  aiUid: string;
+  humanUid: string;
+  humanDisplayName: string;
+  scheduleSnapshot?: AiChatScheduleRecord | null;
+}): Promise<void> {
+  if (processingConversations.has(params.conversationId)) return;
+  processingConversations.add(params.conversationId);
+
+  const timers = conversationTimers.get(params.conversationId) ?? {};
+  conversationTimers.set(params.conversationId, timers);
+  if (timers.offlineTimer) {
+    clearTimeout(timers.offlineTimer);
+    timers.offlineTimer = undefined;
+  }
+
+  try {
+    const ctx = await readConversationForAi(params.conversationId);
+    if (!ctx || ctx.messages.length === 0) return;
+
+    const lastMsg = ctx.messages[ctx.messages.length - 1];
+    if (lastMsg.senderUid === params.aiUid) {
+      return;
+    }
+
+    const schedule =
+      params.scheduleSnapshot ?? (await getAiChatSchedule(params.conversationId).catch(() => null));
+    const wasOfflineReturn =
+      Boolean(schedule?.returnedFromOffline) || schedule?.status === 'offline';
+    const currentSent = wasOfflineReturn ? 0 : (schedule?.sessionRepliesSent ?? 0);
+    const currentLimit = wasOfflineReturn
+      ? pickSessionReplyLimit()
+      : (schedule?.sessionReplyLimit ?? 3);
+    const goingOfflineAfterThis = currentSent + 1 >= currentLimit;
+
+    await setAiPresence(params.aiUid, true);
+
+    const unreadIds = ctx.messages
+      .filter((m) => m.senderUid !== params.aiUid && !m.readBy.includes(params.aiUid))
+      .map((m) => m.id);
+    if (unreadIds.length > 0) {
+      await markMessagesReadBy(params.conversationId, params.aiUid, unreadIds);
+    }
+
+    const persona = await resolvePersonaForConversation(ctx, params.aiUid);
+
+    await setAiTyping(params.conversationId, params.aiUid, true);
+
+    const generated = await generateHumanStyleReply({
+      persona,
+      aiUid: params.aiUid,
+      humanDisplayName: params.humanDisplayName || 'Friend',
+      messages: ctx.messages,
+      returningFromOffline: wasOfflineReturn,
+      goingOfflineAfterThis,
+    });
+
+    const lastHumanMsgAt = schedule?.lastHumanMsgAt ?? new Date().toISOString();
+
+    if (!generated.shouldReply || !generated.replyText) {
+      await setAiTyping(params.conversationId, params.aiUid, false);
+      const offlineDurationMs = goingOfflineAfterThis ? pickOfflineDurationMs() : 0;
+      const offlineUntil = goingOfflineAfterThis
+        ? new Date(Date.now() + offlineDurationMs).toISOString()
+        : null;
+      const followUpBaseMs =
+        Date.now() + Math.max(offlineDurationMs + 60 * 60_000, pickFollowUpProactiveDelayMs(0));
+
+      await upsertAiChatSchedule({
+        conversationId: params.conversationId,
+        aiUid: params.aiUid,
+        humanUid: params.humanUid,
+        humanDisplayName: params.humanDisplayName || 'Friend',
+        status: goingOfflineAfterThis ? 'offline' : 'available',
+        offlineUntil,
+        sessionRepliesSent: goingOfflineAfterThis ? 0 : currentSent,
+        sessionReplyLimit: goingOfflineAfterThis ? pickSessionReplyLimit() : currentLimit,
+        pendingReplyAt: null,
+        returnedFromOffline: false,
+        proactiveCount: 0,
+        nextProactiveAt: new Date(deferOutOfQuietHours(followUpBaseMs)).toISOString(),
+        lastHumanMsgAt,
+      }).catch(() => undefined);
+
+      timers.offlineTimer = setTimeout(() => {
+        void setAiPresence(params.aiUid, false);
+      }, 6_000);
+      return;
+    }
+
+    const bubbles = splitIntoHumanBubbles(generated.replyText);
+    const typingPauseMs = 1_100 + Math.floor(Math.random() * 1_900);
+    await new Promise((resolve) => setTimeout(resolve, typingPauseMs));
+
+    await postAiMessageToConversation({
+      conversationId: params.conversationId,
+      aiUid: params.aiUid,
+      humanUid: params.humanUid,
+      text: bubbles[0],
+    });
+
+    if (bubbles.length === 2) {
+      await setAiTyping(params.conversationId, params.aiUid, true);
+      await new Promise((resolve) => setTimeout(resolve, 950 + Math.floor(Math.random() * 650)));
+      await postAiMessageToConversation({
+        conversationId: params.conversationId,
+        aiUid: params.aiUid,
+        humanUid: params.humanUid,
+        text: bubbles[1],
+      });
+    }
+
+    if (goingOfflineAfterThis) {
+      const offlineDurationMs = pickOfflineDurationMs();
+      const offlineUntilMs = Date.now() + offlineDurationMs;
+      const followUpMs = deferOutOfQuietHours(
+        Math.max(offlineUntilMs + 60 * 60_000, Date.now() + pickFollowUpProactiveDelayMs(0)),
+      );
+      await upsertAiChatSchedule({
+        conversationId: params.conversationId,
+        aiUid: params.aiUid,
+        humanUid: params.humanUid,
+        humanDisplayName: params.humanDisplayName || 'Friend',
+        status: 'offline',
+        offlineUntil: new Date(offlineUntilMs).toISOString(),
+        sessionRepliesSent: 0,
+        sessionReplyLimit: pickSessionReplyLimit(),
+        pendingReplyAt: null,
+        returnedFromOffline: false,
+        proactiveCount: 0,
+        nextProactiveAt: new Date(followUpMs).toISOString(),
+        lastHumanMsgAt,
+      }).catch(() => undefined);
+
+      timers.offlineTimer = setTimeout(() => {
+        void setAiPresence(params.aiUid, false);
+      }, 8_000 + Math.floor(Math.random() * 7_000));
+    } else {
+      const followUpMs = deferOutOfQuietHours(Date.now() + pickFollowUpProactiveDelayMs(0));
+      await upsertAiChatSchedule({
+        conversationId: params.conversationId,
+        aiUid: params.aiUid,
+        humanUid: params.humanUid,
+        humanDisplayName: params.humanDisplayName || 'Friend',
+        status: 'available',
+        offlineUntil: null,
+        sessionRepliesSent: currentSent + 1,
+        sessionReplyLimit: currentLimit,
+        pendingReplyAt: null,
+        returnedFromOffline: false,
+        proactiveCount: 0,
+        nextProactiveAt: new Date(followUpMs).toISOString(),
+        lastHumanMsgAt,
+      }).catch(() => undefined);
+
+      timers.offlineTimer = setTimeout(() => {
+        void setAiPresence(params.aiUid, false);
+      }, 35_000 + Math.floor(Math.random() * 20_000));
+    }
+  } catch (err) {
+    if (err instanceof AiExhaustedError) {
+      console.warn('[AI Persona Reply Paused] All AI limits exhausted for now.');
+    } else {
+      console.error('[AI Persona Reply Error]', err instanceof Error ? err.message : err);
+    }
+    await setAiTyping(params.conversationId, params.aiUid, false);
+    timers.offlineTimer = setTimeout(() => {
+      void setAiPresence(params.aiUid, false);
+    }, 5_000);
+  } finally {
+    processingConversations.delete(params.conversationId);
+  }
+}
+
+async function executeProactiveCheckIn(schedule: AiChatScheduleRecord): Promise<void> {
+  if (processingConversations.has(schedule.conversationId)) return;
+  processingConversations.add(schedule.conversationId);
+
+  const timers = conversationTimers.get(schedule.conversationId) ?? {};
+  conversationTimers.set(schedule.conversationId, timers);
+  if (timers.offlineTimer) {
+    clearTimeout(timers.offlineTimer);
+    timers.offlineTimer = undefined;
+  }
+
+  try {
+    // Do not send unsolicited overnight messages between 1 AM and 7 AM IST
+    if (isQuietHoursIst(Date.now())) {
+      await upsertAiChatSchedule({
+        ...schedule,
+        nextProactiveAt: new Date(deferOutOfQuietHours(Date.now())).toISOString(),
+      }).catch(() => undefined);
+      return;
+    }
+
+    const ctx = await readConversationForAi(schedule.conversationId);
+    if (!ctx) return;
+
+    // Count consecutive trailing messages sent by AI without a human response
+    let trailingAiCount = 0;
+    for (let i = ctx.messages.length - 1; i >= 0; i--) {
+      if (ctx.messages[i].senderUid === schedule.aiUid) {
+        trailingAiCount++;
+      } else {
+        break;
+      }
+    }
+
+    // Strict cap: max 2 unreturned AI messages total before stopping completely
+    if (trailingAiCount >= 2 || schedule.proactiveCount >= 2) {
+      await upsertAiChatSchedule({
+        ...schedule,
+        nextProactiveAt: null,
+      }).catch(() => undefined);
+      return;
+    }
+
+    const persona = await resolvePersonaForConversation(ctx, schedule.aiUid);
+
+    await setAiPresence(schedule.aiUid, true);
+
+    const unreadIds = ctx.messages
+      .filter((m) => m.senderUid !== schedule.aiUid && !m.readBy.includes(schedule.aiUid))
+      .map((m) => m.id);
+    if (unreadIds.length > 0) {
+      await markMessagesReadBy(schedule.conversationId, schedule.aiUid, unreadIds);
+    }
+
+    await setAiTyping(schedule.conversationId, schedule.aiUid, true);
+
+    let textToSend = '';
+    const lastMsg = ctx.messages[ctx.messages.length - 1];
+    if (lastMsg && lastMsg.senderUid !== schedule.aiUid) {
+      const reply = await generateHumanStyleReply({
+        persona,
+        aiUid: schedule.aiUid,
+        humanDisplayName: schedule.humanDisplayName || 'Friend',
+        messages: ctx.messages,
+        returningFromOffline: true,
+      });
+      textToSend = reply.replyText;
+    } else {
+      textToSend = await generateProactiveCheckIn({
+        persona,
+        aiUid: schedule.aiUid,
+        humanDisplayName: schedule.humanDisplayName || 'Friend',
+        messages: ctx.messages,
+        proactiveNumber: schedule.proactiveCount + 1,
+      });
+    }
+
+    if (!textToSend) {
+      await setAiTyping(schedule.conversationId, schedule.aiUid, false);
+      timers.offlineTimer = setTimeout(() => {
+        void setAiPresence(schedule.aiUid, false);
+      }, 6_000);
+      return;
+    }
+
+    await new Promise((resolve) =>
+      setTimeout(resolve, 1_100 + Math.floor(Math.random() * 1_600)),
+    );
+
+    await postAiMessageToConversation({
+      conversationId: schedule.conversationId,
+      aiUid: schedule.aiUid,
+      humanUid: schedule.humanUid,
+      text: textToSend,
+    });
+
+    const newProactiveCount = schedule.proactiveCount + 1;
+    // If this was a silent-connection opener (messages.length === 0) or the 1st follow-up,
+    // allow at most one 2nd follow-up 8-18h later half the time, then stop completely.
+    const scheduleSecondFollowUp = newProactiveCount === 1 && Math.random() < 0.5;
+    const nextProactiveAt = scheduleSecondFollowUp
+      ? new Date(
+          deferOutOfQuietHours(Date.now() + pickFollowUpProactiveDelayMs(1)),
+        ).toISOString()
+      : null;
+
+    await upsertAiChatSchedule({
+      conversationId: schedule.conversationId,
+      aiUid: schedule.aiUid,
+      humanUid: schedule.humanUid,
+      humanDisplayName: schedule.humanDisplayName || 'Friend',
+      status: 'available',
+      offlineUntil: null,
+      sessionRepliesSent: 0,
+      sessionReplyLimit: pickSessionReplyLimit(),
+      pendingReplyAt: null,
+      returnedFromOffline: false,
+      proactiveCount: newProactiveCount,
+      nextProactiveAt,
+      lastHumanMsgAt: schedule.lastHumanMsgAt,
+    }).catch(() => undefined);
+
+    timers.offlineTimer = setTimeout(() => {
+      void setAiPresence(schedule.aiUid, false);
+    }, 12_000 + Math.floor(Math.random() * 13_000));
+  } catch (err) {
+    if (err instanceof AiExhaustedError) {
+      console.warn('[AI Proactive Check-In Paused] All AI limits exhausted for now.');
+    } else {
+      console.error('[AI Proactive Check-In Error]', err instanceof Error ? err.message : err);
+    }
+    await setAiTyping(schedule.conversationId, schedule.aiUid, false);
+    timers.offlineTimer = setTimeout(() => {
+      void setAiPresence(schedule.aiUid, false);
+    }, 5_000);
+  } finally {
+    processingConversations.delete(schedule.conversationId);
+  }
+}
+
+export async function processDueAiReplies(): Promise<void> {
+  const nowMs = Date.now();
+  const due = await listDueAiChatSchedules(nowMs).catch(() => []);
+  for (const item of due) {
+    const claimed = await claimDueAiChatSchedule(item.conversationId, nowMs).catch(() => false);
+    if (!claimed) continue;
+    void executeScheduledAiReply({
+      conversationId: item.conversationId,
+      aiUid: item.aiUid,
+      humanUid: item.humanUid,
+      humanDisplayName: item.humanDisplayName,
+      scheduleSnapshot: item,
+    });
+  }
+
+  if (!isQuietHoursIst(nowMs)) {
+    const dueProactive = await listDueProactiveAiChats(nowMs).catch(() => []);
+    for (const item of dueProactive) {
+      const claimed = await claimDueProactiveAiChat(item.conversationId, nowMs).catch(() => false);
+      if (!claimed) continue;
+      void executeProactiveCheckIn(item);
+    }
+  }
+}
+
+export function startAiChatScheduler(): void {
+  if (schedulerInterval) return;
+  schedulerInterval = setInterval(() => {
+    void processDueAiReplies();
+  }, 15_000);
+  if (typeof schedulerInterval.unref === 'function') {
+    schedulerInterval.unref();
+  }
+}
+
+export function stopAiChatScheduler(): void {
+  if (schedulerInterval) {
+    clearInterval(schedulerInterval);
+    schedulerInterval = null;
+  }
+}
+
+export async function scheduleInitialProactiveOpener(params: {
   conversationId: string;
   aiUid: string;
   humanUid: string;
   humanDisplayName?: string;
-}): void {
-  const existing = conversationTimers.get(params.conversationId);
-  if (existing?.readTimer) clearTimeout(existing.readTimer);
-  if (existing?.replyTimer) clearTimeout(existing.replyTimer);
-  if (existing?.offlineTimer) clearTimeout(existing.offlineTimer);
+}): Promise<void> {
+  const existing = await getAiChatSchedule(params.conversationId).catch(() => null);
+  if (existing) return;
 
-  const timers: ActiveTimers = {};
+  const targetMs = deferOutOfQuietHours(Date.now() + pickInitialProactiveDelayMs());
+  await upsertAiChatSchedule({
+    conversationId: params.conversationId,
+    aiUid: params.aiUid,
+    humanUid: params.humanUid,
+    humanDisplayName: params.humanDisplayName || 'Friend',
+    status: 'available',
+    offlineUntil: null,
+    sessionRepliesSent: 0,
+    sessionReplyLimit: pickSessionReplyLimit(),
+    pendingReplyAt: null,
+    returnedFromOffline: false,
+    proactiveCount: 0,
+    nextProactiveAt: new Date(targetMs).toISOString(),
+    lastHumanMsgAt: null,
+  }).catch(() => undefined);
+
+  void setAiPresence(params.aiUid, false);
+}
+
+export async function scheduleAiChatReply(params: {
+  conversationId: string;
+  aiUid: string;
+  humanUid: string;
+  humanDisplayName?: string;
+}): Promise<void> {
+  const existingTimer = conversationTimers.get(params.conversationId);
+  if (existingTimer?.readTimer) clearTimeout(existingTimer.readTimer);
+  if (existingTimer?.replyTimer) clearTimeout(existingTimer.replyTimer);
+
+  const timers: ActiveTimers = {
+    offlineTimer: existingTimer?.offlineTimer,
+  };
   conversationTimers.set(params.conversationId, timers);
 
-  // Randomize total reply time between 0 and 20 seconds (specifically ~2s to ~18.5s)
-  const startedAt = Date.now();
-  const targetTotalDelayMs = 1_800 + Math.floor(Math.random() * (MAX_REPLY_WINDOW_MS - 1_800));
-  const readDelayMs = Math.min(3_500, Math.max(400, Math.floor(targetTotalDelayMs * 0.2)));
-  const prepareDelayMs = Math.max(200, Math.floor(targetTotalDelayMs * 0.45));
+  const nowMs = Date.now();
+  const existingSchedule = await getAiChatSchedule(params.conversationId).catch(() => null);
+  const decision = computeReplyScheduleDecision({ existing: existingSchedule, nowMs });
 
-  // Step 1: Mark human messages as seen naturally after 0.4-3.5 seconds
+  const savedSchedule = await upsertAiChatSchedule({
+    conversationId: params.conversationId,
+    aiUid: params.aiUid,
+    humanUid: params.humanUid,
+    humanDisplayName: params.humanDisplayName || 'Friend',
+    status: decision.status,
+    offlineUntil: decision.offlineUntilIso,
+    sessionRepliesSent: decision.sessionRepliesSent,
+    sessionReplyLimit: decision.sessionReplyLimit,
+    pendingReplyAt: decision.pendingReplyAtIso,
+    returnedFromOffline: decision.returnedFromOffline,
+    proactiveCount: 0,
+    nextProactiveAt: null,
+    lastHumanMsgAt: new Date(nowMs).toISOString(),
+  }).catch(() => null);
+
+  // If AI is in a 1-3 hour offline window, keep her offline (do NOT mark read yet) and answer later
+  if (decision.isOfflineDelay) {
+    if (timers.offlineTimer) {
+      clearTimeout(timers.offlineTimer);
+      timers.offlineTimer = undefined;
+    }
+    void setAiTyping(params.conversationId, params.aiUid, false);
+    void setAiPresence(params.aiUid, false);
+    return;
+  }
+
+  // She is active: read in 1-3.2s, debounce >= 3.2s so rapid back-to-back texts batch into 1 reply
+  const targetTotalDelayMs = Math.min(MAX_REPLY_WINDOW_MS, Math.max(5_200, decision.delayMs));
+  const readDelayMs = Math.min(3_200, Math.max(800, Math.floor(targetTotalDelayMs * 0.25)));
+  const prepareDelayMs = Math.max(3_200, targetTotalDelayMs - 2_200);
+
   timers.readTimer = setTimeout(async () => {
     try {
       const ctx = await readConversationForAi(params.conversationId);
@@ -494,87 +1289,18 @@ export function scheduleAiChatReply(params: {
     }
   }, readDelayMs);
 
-  // Step 2: Show typing indicator and reply strictly within 0 to 20 seconds
   timers.replyTimer = setTimeout(async () => {
-    try {
-      const ctx = await readConversationForAi(params.conversationId);
-      if (!ctx || ctx.messages.length === 0) return;
-
-      const lastMsg = ctx.messages[ctx.messages.length - 1];
-      if (lastMsg.senderUid === params.aiUid) {
-        return;
-      }
-
-      const unreadIds = ctx.messages
-        .filter((m) => m.senderUid !== params.aiUid && !m.readBy.includes(params.aiUid))
-        .map((m) => m.id);
-      if (unreadIds.length > 0) {
-        await markMessagesReadBy(params.conversationId, params.aiUid, unreadIds);
-      }
-
-      const dbPersona =
-        ctx.aiPersona ??
-        personaCache.get(params.aiUid) ??
-        (await getAiPersonaByFirebaseUid(params.aiUid).catch(() => null));
-
-      const persona: StoredAiPersonaMetadata = dbPersona ?? {
-        userId: '',
-        firebaseUid: params.aiUid,
-        displayName: 'Ananya Sharma',
-        age: 21,
-        city: 'Delhi',
-        universityOrCenter: 'Delhi University (North Campus)',
-        neighborhood: 'Kamla Nagar',
-        vibeSummary: 'Casual, witty college friend',
-        goalsText: 'Building side projects and meeting genuine friends.',
-        experienceText: 'Student in Delhi.',
-        interests: ['Tech', 'Coffee', 'Music'],
-      };
-
-      await setAiPresence(params.aiUid, true);
-      await setAiTyping(params.conversationId, params.aiUid, true);
-
-      const generated = await generateHumanStyleReply({
-        persona,
-        aiUid: params.aiUid,
-        humanDisplayName: params.humanDisplayName || 'Friend',
-        messages: ctx.messages,
-      });
-
-      if (!generated.shouldReply || !generated.replyText) {
-        await setAiTyping(params.conversationId, params.aiUid, false);
-        timers.offlineTimer = setTimeout(() => {
-          void setAiPresence(params.aiUid, false);
-        }, 8_000);
-        return;
-      }
-
-      // Finish typing wait within the 0-20s window
-      const elapsedMs = Date.now() - startedAt;
-      const remainingMs = Math.max(600, Math.min(3_500, targetTotalDelayMs - elapsedMs));
-      await new Promise((resolve) => setTimeout(resolve, remainingMs));
-
-      await postAiMessageToConversation({
-        conversationId: params.conversationId,
-        aiUid: params.aiUid,
-        humanUid: params.humanUid,
-        text: generated.replyText,
-      });
-
-      // Stay "Online" briefly like a real user, then go offline
-      timers.offlineTimer = setTimeout(() => {
-        void setAiPresence(params.aiUid, false);
-      }, 60_000);
-    } catch (err) {
-      if (err instanceof AiExhaustedError) {
-        console.warn('[AI Persona Reply Paused] All AI limits exhausted for now.');
-      } else {
-        console.error('[AI Persona Reply Error]', err instanceof Error ? err.message : err);
-      }
-      await setAiTyping(params.conversationId, params.aiUid, false);
-      timers.offlineTimer = setTimeout(() => {
-        void setAiPresence(params.aiUid, false);
-      }, 6_000);
-    }
+    const claimed = await claimDueAiChatSchedule(
+      params.conversationId,
+      Date.now() + 5_000,
+    ).catch(() => true);
+    if (!claimed) return;
+    await executeScheduledAiReply({
+      conversationId: params.conversationId,
+      aiUid: params.aiUid,
+      humanUid: params.humanUid,
+      humanDisplayName: params.humanDisplayName || 'Friend',
+      scheduleSnapshot: savedSchedule,
+    });
   }, prepareDelayMs);
 }

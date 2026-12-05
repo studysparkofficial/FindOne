@@ -80,35 +80,57 @@ async function fetchWithHtmlRetry(
   const res = await fetch(url, await initFactory());
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   if (contentType.includes('text/html')) {
-    await new Promise((r) => setTimeout(r, 800));
+    await new Promise((r) => setTimeout(r, 500));
     return fetch(url, await initFactory());
   }
   return res;
 }
 
-async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetchWithHtmlRetry(`${API_BASE}${path}`, async () => {
-    const headers = await getAuthHeaders();
-    return {
-      ...init,
-      headers: {
-        ...headers,
-        ...(init.headers as Record<string, string> | undefined),
-      },
-    };
-  });
+async function apiFetch<T>(
+  path: string,
+  init: RequestInit & { timeoutMs?: number } = {},
+): Promise<T> {
+  const { timeoutMs = 15_000, ...fetchInit } = init;
+  const controller = new AbortController();
+  const timeoutId =
+    typeof window !== 'undefined' && !fetchInit.signal
+      ? window.setTimeout(() => controller.abort(), timeoutMs)
+      : null;
 
-  if (!res.ok) {
-    let message = `Request failed (${res.status})`;
-    try {
-      const body = await parseJsonSafe<{ error?: string }>(res);
-      if (body.error) message = body.error;
-    } catch {
-      // Ignore non-JSON error body
+  try {
+    const res = await fetchWithHtmlRetry(`${API_BASE}${path}`, async () => {
+      const headers = await getAuthHeaders();
+      return {
+        ...fetchInit,
+        signal: fetchInit.signal ?? controller.signal,
+        headers: {
+          ...headers,
+          ...(fetchInit.headers as Record<string, string> | undefined),
+        },
+      };
+    });
+
+    if (!res.ok) {
+      let message = `Request failed (${res.status})`;
+      try {
+        const body = await parseJsonSafe<{ error?: string }>(res);
+        if (body.error) message = body.error;
+      } catch {
+        // Ignore non-JSON error body
+      }
+      throw new Error(message);
     }
-    throw new Error(message);
+    return parseJsonSafe<T>(res);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Request timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== null) {
+      window.clearTimeout(timeoutId);
+    }
   }
-  return parseJsonSafe<T>(res);
 }
 
 export async function discoverMatch(params: {

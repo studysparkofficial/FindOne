@@ -4,6 +4,7 @@ import { motion } from 'framer-motion';
 import { AmbientCanvas } from '../components/AmbientCanvas';
 import { useAuth } from '../context/AuthContext';
 import { discoverMatch } from '../services/api';
+import type { MatchProfile } from '../types';
 
 const STATUS_MESSAGES = [
   'Understanding your ambitions...',
@@ -17,31 +18,51 @@ export function MatchingPage() {
     useAuth();
   const [stageIndex, setStageIndex] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const startedRef = useRef(false);
+  const inFlightRef = useRef<Promise<{ match: MatchProfile | null; hasMore: boolean }> | null>(null);
+
+  const latestArgsRef = useRef({
+    onboardingDraft,
+    skippedIds,
+    firebaseUser,
+    profile,
+  });
+  latestArgsRef.current = {
+    onboardingDraft,
+    skippedIds,
+    firebaseUser,
+    profile,
+  };
+
+  const hasGoals = Boolean(onboardingDraft.goalsText.trim() || profile?.goalsText.trim());
 
   useEffect(() => {
-    if (loadingAuth || startedRef.current) return;
+    if (loadingAuth) return;
 
-    const hasGoals = Boolean(onboardingDraft.goalsText.trim() || profile?.goalsText.trim());
     if (!hasGoals) {
       navigate('/onboarding', { replace: true });
       return;
     }
 
-    startedRef.current = true;
     let cancelled = false;
     const interval = setInterval(() => {
       setStageIndex((i) => Math.min(i + 1, STATUS_MESSAGES.length - 1));
-    }, 800);
+    }, 600);
+
+    if (!inFlightRef.current) {
+      const { firebaseUser: user, profile: prof, onboardingDraft: draft, skippedIds: skips } =
+        latestArgsRef.current;
+      inFlightRef.current = discoverMatch({
+        draft: user && prof ? undefined : draft,
+        excludeUserIds: skips,
+      });
+    }
 
     (async () => {
       try {
         setStageIndex(0);
-        const result = await discoverMatch({
-          draft: firebaseUser && profile ? undefined : onboardingDraft,
-          excludeUserIds: skippedIds,
-        });
+        const result = await inFlightRef.current!;
         if (cancelled) return;
+        inFlightRef.current = null;
         setPendingMatch(result.match);
         setStageIndex(2);
         navigate('/discover', {
@@ -50,6 +71,7 @@ export function MatchingPage() {
         });
       } catch (err) {
         if (cancelled) return;
+        inFlightRef.current = null;
         const raw = err instanceof Error ? err.message : '';
         if (/RESOURCE_EXHAUSTED|quota|rate.?limit|429|generativelanguage|openai|api key/i.test(raw)) {
           setPendingMatch(null);
@@ -67,15 +89,7 @@ export function MatchingPage() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [
-    firebaseUser,
-    loadingAuth,
-    navigate,
-    onboardingDraft,
-    profile,
-    setPendingMatch,
-    skippedIds,
-  ]);
+  }, [hasGoals, loadingAuth, navigate, setPendingMatch]);
 
   return (
     <div className="relative flex min-h-screen flex-col items-center justify-center px-6">

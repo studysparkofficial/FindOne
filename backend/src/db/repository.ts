@@ -79,6 +79,23 @@ export interface DiscoveryPacingState {
   totalAiShown: number;
 }
 
+export interface AiChatScheduleRecord {
+  conversationId: string;
+  aiUid: string;
+  humanUid: string;
+  humanDisplayName: string;
+  status: 'available' | 'offline';
+  offlineUntil: string | null;
+  sessionRepliesSent: number;
+  sessionReplyLimit: number;
+  pendingReplyAt: string | null;
+  returnedFromOffline: boolean;
+  proactiveCount: number;
+  nextProactiveAt: string | null;
+  lastHumanMsgAt: string | null;
+  updatedAt: string;
+}
+
 interface InMemoryStore {
   users: Map<string, UserRecord>;
   usersByUid: Map<string, string>;
@@ -92,6 +109,7 @@ interface InMemoryStore {
   aiPersonasByUid: Map<string, string>;
   aiExposures: Map<string, Array<{ aiUserId: string; aiDisplayName: string }>>;
   discoveryPacing: Map<string, DiscoveryPacingState>;
+  aiChatSchedules: Map<string, AiChatScheduleRecord>;
 }
 
 const mem: InMemoryStore = {
@@ -107,6 +125,7 @@ const mem: InMemoryStore = {
   aiPersonasByUid: new Map(),
   aiExposures: new Map(),
   discoveryPacing: new Map(),
+  aiChatSchedules: new Map(),
 };
 
 let aiTablesInitPromise: Promise<void> | null = null;
@@ -154,6 +173,40 @@ async function ensureAiPersonaTables(): Promise<void> {
           total_ai_shown INT NOT NULL DEFAULT 0,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS ai_chat_schedules (
+          conversation_id VARCHAR(255) PRIMARY KEY,
+          ai_uid VARCHAR(128) NOT NULL,
+          human_uid VARCHAR(128) NOT NULL,
+          human_display_name VARCHAR(80) NOT NULL DEFAULT 'Friend',
+          status VARCHAR(20) NOT NULL DEFAULT 'available',
+          offline_until TIMESTAMPTZ,
+          session_replies_sent INT NOT NULL DEFAULT 0,
+          session_reply_limit INT NOT NULL DEFAULT 3,
+          pending_reply_at TIMESTAMPTZ,
+          returned_from_offline BOOLEAN NOT NULL DEFAULT FALSE,
+          proactive_count INT NOT NULL DEFAULT 0,
+          next_proactive_at TIMESTAMPTZ,
+          last_human_msg_at TIMESTAMPTZ,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await pool.query(`
+        ALTER TABLE ai_chat_schedules
+          ADD COLUMN IF NOT EXISTS proactive_count INT NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS next_proactive_at TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS last_human_msg_at TIMESTAMPTZ;
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_ai_chat_schedules_due
+          ON ai_chat_schedules (pending_reply_at)
+          WHERE pending_reply_at IS NOT NULL;
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_ai_chat_schedules_proactive
+          ON ai_chat_schedules (next_proactive_at)
+          WHERE next_proactive_at IS NOT NULL;
       `);
       await pool.query(`
         UPDATE profiles p
@@ -1231,14 +1284,13 @@ export async function recordAiExposure(params: {
     const profile = await getProfileByUserId(params.aiUserId);
     resolvedName = profile?.displayName ?? 'Match';
   }
-  for (const key of cleanKeys) {
-    await pool.query(
-      `INSERT INTO ai_persona_exposures (viewer_key, ai_user_id, ai_display_name)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (viewer_key, ai_user_id) DO NOTHING`,
-      [key.slice(0, 160), params.aiUserId, resolvedName.slice(0, 80)],
-    );
-  }
+  const truncatedKeys = cleanKeys.map((k) => k.slice(0, 160));
+  await pool.query(
+    `INSERT INTO ai_persona_exposures (viewer_key, ai_user_id, ai_display_name)
+     SELECT k, $2, $3 FROM unnest($1::text[]) AS k
+     ON CONFLICT (viewer_key, ai_user_id) DO NOTHING`,
+    [truncatedKeys, params.aiUserId, resolvedName.slice(0, 80)],
+  );
 }
 
 function pickNextAiThreshold(): number {
@@ -1342,4 +1394,223 @@ export async function recordDiscoveryShown(
     totalRealShown: Number(r.total_real_shown ?? 0),
     totalAiShown: Number(r.total_ai_shown ?? 0),
   };
+}
+
+function mapAiChatScheduleRow(r: Record<string, unknown>): AiChatScheduleRecord {
+  const toIso = (v: unknown): string | null => {
+    if (!v) return null;
+    if (v instanceof Date) return v.toISOString();
+    return String(v);
+  };
+  return {
+    conversationId: String(r.conversation_id),
+    aiUid: String(r.ai_uid),
+    humanUid: String(r.human_uid),
+    humanDisplayName: String(r.human_display_name ?? 'Friend'),
+    status: r.status === 'offline' ? 'offline' : 'available',
+    offlineUntil: toIso(r.offline_until),
+    sessionRepliesSent: Number(r.session_replies_sent ?? 0),
+    sessionReplyLimit: Math.max(1, Number(r.session_reply_limit ?? 3)),
+    pendingReplyAt: toIso(r.pending_reply_at),
+    returnedFromOffline: Boolean(r.returned_from_offline),
+    proactiveCount: Math.max(0, Number(r.proactive_count ?? 0)),
+    nextProactiveAt: toIso(r.next_proactive_at),
+    lastHumanMsgAt: toIso(r.last_human_msg_at),
+    updatedAt: toIso(r.updated_at) ?? new Date().toISOString(),
+  };
+}
+
+export async function getAiChatSchedule(
+  conversationId: string,
+): Promise<AiChatScheduleRecord | null> {
+  const pool = getPool();
+  if (!pool) {
+    return mem.aiChatSchedules.get(conversationId) ?? null;
+  }
+  await ensureAiPersonaTables();
+  const res = await pool.query(
+    `SELECT conversation_id, ai_uid, human_uid, human_display_name, status, offline_until,
+            session_replies_sent, session_reply_limit, pending_reply_at, returned_from_offline,
+            proactive_count, next_proactive_at, last_human_msg_at, updated_at
+     FROM ai_chat_schedules WHERE conversation_id = $1`,
+    [conversationId],
+  );
+  if (res.rowCount === 0) return null;
+  return mapAiChatScheduleRow(res.rows[0]);
+}
+
+export async function upsertAiChatSchedule(
+  record: Omit<AiChatScheduleRecord, 'updatedAt'>,
+): Promise<AiChatScheduleRecord> {
+  const pool = getPool();
+  const nowIso = new Date().toISOString();
+  if (!pool) {
+    const saved: AiChatScheduleRecord = { ...record, updatedAt: nowIso };
+    mem.aiChatSchedules.set(record.conversationId, saved);
+    return saved;
+  }
+  await ensureAiPersonaTables();
+  const res = await pool.query(
+    `INSERT INTO ai_chat_schedules (
+       conversation_id, ai_uid, human_uid, human_display_name, status, offline_until,
+       session_replies_sent, session_reply_limit, pending_reply_at, returned_from_offline,
+       proactive_count, next_proactive_at, last_human_msg_at, updated_at
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+     ON CONFLICT (conversation_id) DO UPDATE SET
+       ai_uid = EXCLUDED.ai_uid,
+       human_uid = EXCLUDED.human_uid,
+       human_display_name = EXCLUDED.human_display_name,
+       status = EXCLUDED.status,
+       offline_until = EXCLUDED.offline_until,
+       session_replies_sent = EXCLUDED.session_replies_sent,
+       session_reply_limit = EXCLUDED.session_reply_limit,
+       pending_reply_at = EXCLUDED.pending_reply_at,
+       returned_from_offline = EXCLUDED.returned_from_offline,
+       proactive_count = EXCLUDED.proactive_count,
+       next_proactive_at = EXCLUDED.next_proactive_at,
+       last_human_msg_at = EXCLUDED.last_human_msg_at,
+       updated_at = NOW()
+     RETURNING conversation_id, ai_uid, human_uid, human_display_name, status, offline_until,
+               session_replies_sent, session_reply_limit, pending_reply_at, returned_from_offline,
+               proactive_count, next_proactive_at, last_human_msg_at, updated_at`,
+    [
+      record.conversationId,
+      record.aiUid,
+      record.humanUid,
+      record.humanDisplayName.slice(0, 80),
+      record.status,
+      record.offlineUntil,
+      record.sessionRepliesSent,
+      record.sessionReplyLimit,
+      record.pendingReplyAt,
+      record.returnedFromOffline,
+      record.proactiveCount,
+      record.nextProactiveAt,
+      record.lastHumanMsgAt,
+    ],
+  );
+  return mapAiChatScheduleRow(res.rows[0]);
+}
+
+export async function listDueAiChatSchedules(nowMs = Date.now()): Promise<AiChatScheduleRecord[]> {
+  const pool = getPool();
+  if (!pool) {
+    const out: AiChatScheduleRecord[] = [];
+    for (const rec of mem.aiChatSchedules.values()) {
+      if (rec.pendingReplyAt && new Date(rec.pendingReplyAt).getTime() <= nowMs) {
+        out.push(rec);
+      }
+    }
+    return out;
+  }
+  await ensureAiPersonaTables();
+  const res = await pool.query(
+    `SELECT conversation_id, ai_uid, human_uid, human_display_name, status, offline_until,
+            session_replies_sent, session_reply_limit, pending_reply_at, returned_from_offline,
+            proactive_count, next_proactive_at, last_human_msg_at, updated_at
+     FROM ai_chat_schedules
+     WHERE pending_reply_at IS NOT NULL
+       AND pending_reply_at <= $1
+     ORDER BY pending_reply_at ASC
+     LIMIT 25`,
+    [new Date(nowMs).toISOString()],
+  );
+  return res.rows.map(mapAiChatScheduleRow);
+}
+
+export async function claimDueAiChatSchedule(
+  conversationId: string,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  const pool = getPool();
+  if (!pool) {
+    const rec = mem.aiChatSchedules.get(conversationId);
+    if (!rec?.pendingReplyAt || new Date(rec.pendingReplyAt).getTime() > nowMs) return false;
+    rec.pendingReplyAt = null;
+    rec.updatedAt = new Date().toISOString();
+    return true;
+  }
+  await ensureAiPersonaTables();
+  const res = await pool.query(
+    `UPDATE ai_chat_schedules
+     SET pending_reply_at = NULL, updated_at = NOW()
+     WHERE conversation_id = $1
+       AND pending_reply_at IS NOT NULL
+       AND pending_reply_at <= $2`,
+    [conversationId, new Date(nowMs).toISOString()],
+  );
+  return (res.rowCount ?? 0) > 0;
+}
+
+export async function listDueProactiveAiChats(
+  nowMs = Date.now(),
+): Promise<AiChatScheduleRecord[]> {
+  const pool = getPool();
+  if (!pool) {
+    const out: AiChatScheduleRecord[] = [];
+    for (const rec of mem.aiChatSchedules.values()) {
+      const offlineMs = rec.offlineUntil ? new Date(rec.offlineUntil).getTime() : 0;
+      if (
+        rec.nextProactiveAt &&
+        new Date(rec.nextProactiveAt).getTime() <= nowMs &&
+        !rec.pendingReplyAt &&
+        rec.proactiveCount < 2 &&
+        offlineMs <= nowMs
+      ) {
+        out.push(rec);
+      }
+    }
+    return out;
+  }
+  await ensureAiPersonaTables();
+  const nowIso = new Date(nowMs).toISOString();
+  const res = await pool.query(
+    `SELECT conversation_id, ai_uid, human_uid, human_display_name, status, offline_until,
+            session_replies_sent, session_reply_limit, pending_reply_at, returned_from_offline,
+            proactive_count, next_proactive_at, last_human_msg_at, updated_at
+     FROM ai_chat_schedules
+     WHERE next_proactive_at IS NOT NULL
+       AND next_proactive_at <= $1
+       AND pending_reply_at IS NULL
+       AND proactive_count < 2
+       AND (offline_until IS NULL OR offline_until <= $1)
+     ORDER BY next_proactive_at ASC
+     LIMIT 15`,
+    [nowIso],
+  );
+  return res.rows.map(mapAiChatScheduleRow);
+}
+
+export async function claimDueProactiveAiChat(
+  conversationId: string,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  const pool = getPool();
+  if (!pool) {
+    const rec = mem.aiChatSchedules.get(conversationId);
+    if (
+      !rec?.nextProactiveAt ||
+      new Date(rec.nextProactiveAt).getTime() > nowMs ||
+      rec.pendingReplyAt ||
+      rec.proactiveCount >= 2
+    ) {
+      return false;
+    }
+    rec.nextProactiveAt = null;
+    rec.updatedAt = new Date().toISOString();
+    return true;
+  }
+  await ensureAiPersonaTables();
+  const res = await pool.query(
+    `UPDATE ai_chat_schedules
+     SET next_proactive_at = NULL, updated_at = NOW()
+     WHERE conversation_id = $1
+       AND next_proactive_at IS NOT NULL
+       AND next_proactive_at <= $2
+       AND pending_reply_at IS NULL
+       AND proactive_count < 2`,
+    [conversationId, new Date(nowMs).toISOString()],
+  );
+  return (res.rowCount ?? 0) > 0;
 }

@@ -175,6 +175,7 @@ export async function setAiPresence(aiUid: string, online: boolean): Promise<voi
       {
         online,
         visible: true,
+        lastSeenAt: admin.firestore.FieldValue.serverTimestamp(),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       },
       { merge: true },

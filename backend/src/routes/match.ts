@@ -76,6 +76,7 @@ matchRouter.post('/discover', optionalAuth, async (req: AuthenticatedRequest, re
   const data = parsed.data;
   const authUser = req.authUser;
   const viewerKeys = resolveViewerKeys(req);
+  const primaryViewerKey = viewerKeys[0] || 'anon';
   let queryGoals = data.goalsText ? sanitizeText(data.goalsText, 2000) : '';
   let queryExp = sanitizeText(data.experienceText, 2000);
   let queryInterests = sanitizeStringArray(data.interests);
@@ -88,35 +89,47 @@ matchRouter.post('/discover', optionalAuth, async (req: AuthenticatedRequest, re
 
   const excludedIds = new Set<string>(data.excludeUserIds);
 
-  if (authUser) {
-    excludedIds.add(authUser.id);
-    queryAgeGroup = authUser.ageGroup;
-    const dbExcluded = await getExcludedUserIdsForUser(authUser.id);
-    dbExcluded.forEach((id) => excludedIds.add(id));
-
-    const profile = await getProfileByUserId(authUser.id);
-    if (profile && !queryGoals) {
-      queryGoals = profile.goalsText;
-      queryExp = profile.experienceText;
-      queryInterests = profile.interests;
-      queryPrefs = profile.connectionPreferences;
-      queryName = profile.displayName;
-      queryCommitment = profile.commitmentLevel;
-      queryAvailability = profile.availability;
-      existingEmbedding = profile.embedding;
-    }
-  }
-
-  if (!queryGoals || queryGoals.length < 10) {
-    res.status(400).json({ error: 'Please share your goals and ambitions (at least 10 characters).' });
-    return;
-  }
-
   try {
-    const seenAi = await getSeenAiExposures(viewerKeys).catch(() => ({
-      userIds: [] as string[],
-      displayNames: [] as string[],
-    }));
+    const [dbExcluded, profile, seenAi, pacing] = await Promise.all([
+      authUser
+        ? getExcludedUserIdsForUser(authUser.id).catch(() => new Set<string>())
+        : Promise.resolve(new Set<string>()),
+      authUser ? getProfileByUserId(authUser.id).catch(() => null) : Promise.resolve(null),
+      getSeenAiExposures(viewerKeys).catch(() => ({
+        userIds: [] as string[],
+        displayNames: [] as string[],
+      })),
+      getDiscoveryPacing(primaryViewerKey).catch(() => ({
+        viewerKey: primaryViewerKey,
+        realShownSinceAi: 0,
+        nextAiAfter: 2,
+        totalRealShown: 0,
+        totalAiShown: 0,
+      })),
+    ]);
+
+    if (authUser) {
+      excludedIds.add(authUser.id);
+      queryAgeGroup = authUser.ageGroup;
+      dbExcluded.forEach((id) => excludedIds.add(id));
+
+      if (profile && !queryGoals) {
+        queryGoals = profile.goalsText;
+        queryExp = profile.experienceText;
+        queryInterests = profile.interests;
+        queryPrefs = profile.connectionPreferences;
+        queryName = profile.displayName;
+        queryCommitment = profile.commitmentLevel;
+        queryAvailability = profile.availability;
+        existingEmbedding = profile.embedding;
+      }
+    }
+
+    if (!queryGoals || queryGoals.length < 10) {
+      res.status(400).json({ error: 'Please share your goals and ambitions (at least 10 characters).' });
+      return;
+    }
+
     seenAi.userIds.forEach((id) => excludedIds.add(id));
 
     const embeddingProvider = createEmbeddingProvider();
@@ -148,14 +161,6 @@ matchRouter.post('/discover', optionalAuth, async (req: AuthenticatedRequest, re
     };
 
     const excludedList = Array.from(excludedIds);
-    const primaryViewerKey = viewerKeys[0] || 'anon';
-    const pacing = await getDiscoveryPacing(primaryViewerKey).catch(() => ({
-      viewerKey: primaryViewerKey,
-      realShownSinceAi: 0,
-      nextAiAfter: 2,
-      totalRealShown: 0,
-      totalAiShown: 0,
-    }));
 
     const findRealMatch = async () => {
       const realCandidates = await listDiscoverableCandidates(queryEmbedding, 60, excludedList);
@@ -171,6 +176,48 @@ matchRouter.post('/discover', optionalAuth, async (req: AuthenticatedRequest, re
     };
 
     const findAiMatch = async () => {
+      // 1. Serve instantly from unseen stored AI personas in DB when available
+      const storedAiCandidates = await listDiscoverableAiCandidates(
+        queryEmbedding,
+        15,
+        excludedList,
+      ).catch(() => []);
+
+      if (storedAiCandidates.length > 0) {
+        const storedAiMatches = await rankAndExplainMatches({
+          query: matchQuery,
+          candidates: storedAiCandidates,
+          excludedUserIds: excludedIds,
+          embeddingProvider,
+          explanationProvider,
+          limit: 1,
+        });
+        const storedMatch = storedAiMatches[0] ?? null;
+        if (storedMatch) {
+          await recordAiExposure({
+            viewerKeys,
+            aiUserId: storedMatch.userId,
+            aiDisplayName: storedMatch.displayName,
+          }).catch(() => undefined);
+
+          // Pre-warm one fresh persona in background when unseen AI pool runs low
+          if (storedAiCandidates.length <= 3) {
+            void generateFemalePersonaMatch({
+              displayName: queryName,
+              goalsText: queryGoals,
+              experienceText: queryExp,
+              interests: queryInterests,
+              connectionPreferences: queryPrefs,
+              excludedCount: excludedIds.size + seenAi.displayNames.length + 1,
+              avoidNames: [...seenAi.displayNames, storedMatch.displayName],
+            }).catch(() => undefined);
+          }
+
+          return storedMatch;
+        }
+      }
+
+      // 2. Otherwise generate a fresh AI persona (Gemini -> ChatGPT/OpenAI failover)
       try {
         const generated = await generateFemalePersonaMatch({
           displayName: queryName,
@@ -197,30 +244,13 @@ matchRouter.post('/discover', optionalAuth, async (req: AuthenticatedRequest, re
             '[Match Discover AI Exhausted] Falling back cleanly:',
             aiErr instanceof Error ? aiErr.message.slice(0, 180) : aiErr,
           );
-          const storedAiCandidates = await listDiscoverableAiCandidates(
-            queryEmbedding,
-            20,
-            excludedList,
-          );
-          const storedAiMatches = await rankAndExplainMatches({
-            query: matchQuery,
-            candidates: storedAiCandidates,
-            excludedUserIds: excludedIds,
-            embeddingProvider,
-            explanationProvider,
-            limit: 1,
-          });
-          const storedMatch = storedAiMatches[0] ?? null;
-          if (storedMatch) {
-            await recordAiExposure({
-              viewerKeys,
-              aiUserId: storedMatch.userId,
-              aiDisplayName: storedMatch.displayName,
-            }).catch(() => undefined);
-          }
-          return storedMatch;
+          return null;
         }
-        throw aiErr;
+        console.warn(
+          '[Match Discover AI Generation Error] Falling back cleanly:',
+          aiErr instanceof Error ? aiErr.message.slice(0, 180) : aiErr,
+        );
+        return null;
       }
     };
 

@@ -135,6 +135,30 @@ function inferMediaType(message: ChatMessage): ChatMediaType | null {
   return 'image';
 }
 
+function formatLastSeenStatus(
+  typing: boolean,
+  online: boolean,
+  lastSeenMs: number | null,
+): string {
+  if (typing) return 'Typing...';
+  if (online) return 'Online';
+  if (!lastSeenMs) return 'Offline';
+  const diffMs = Math.max(0, Date.now() - lastSeenMs);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return 'Last seen just now';
+  if (diffMin < 60) return `Last seen ${diffMin}m ago`;
+  const now = new Date();
+  const seen = new Date(lastSeenMs);
+  const sameDay =
+    now.getFullYear() === seen.getFullYear() &&
+    now.getMonth() === seen.getMonth() &&
+    now.getDate() === seen.getDate();
+  const timeStr = seen.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (sameDay) return `Last seen today at ${timeStr}`;
+  if (diffMs < 48 * 60 * 60 * 1000) return `Last seen yesterday at ${timeStr}`;
+  return `Last seen ${seen.toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
+}
+
 function useMobileViewport() {
   const [viewport, setViewport] = useState(() => {
     const hasWin = typeof window !== 'undefined';
@@ -223,6 +247,7 @@ export function MessagesPage() {
   const [loadingStarters, setLoadingStarters] = useState(false);
   const [otherTyping, setOtherTyping] = useState(false);
   const [otherOnline, setOtherOnline] = useState(false);
+  const [otherLastSeenMs, setOtherLastSeenMs] = useState<number | null>(null);
 
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [reportReason, setReportReason] = useState<'spam' | 'harassment' | 'inappropriate_content' | 'impersonation' | 'other'>('harassment');
@@ -284,13 +309,17 @@ export function MessagesPage() {
     if (!firestore || !firebaseUser) return;
     const ref = doc(firestore, 'presence', firebaseUser.uid);
     const visible = profile?.showOnlineStatus ?? true;
-    setDoc(ref, { online: true, visible, updatedAt: serverTimestamp() }, { merge: true }).catch(
-      () => undefined,
-    );
+    setDoc(
+      ref,
+      { online: true, visible, lastSeenAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      { merge: true },
+    ).catch(() => undefined);
     return () => {
-      setDoc(ref, { online: false, visible, updatedAt: serverTimestamp() }, { merge: true }).catch(
-        () => undefined,
-      );
+      setDoc(
+        ref,
+        { online: false, visible, lastSeenAt: serverTimestamp(), updatedAt: serverTimestamp() },
+        { merge: true },
+      ).catch(() => undefined);
     };
   }, [firebaseUser, profile?.showOnlineStatus]);
 
@@ -368,9 +397,16 @@ export function MessagesPage() {
       presenceRef,
       (snap) => {
         const d = snap.data();
-        setOtherOnline(Boolean(d?.visible && d?.online));
+        const visible = Boolean(d?.visible);
+        setOtherOnline(Boolean(visible && d?.online));
+        const tsSource = d?.lastSeenAt ?? d?.updatedAt;
+        const tsMs = tsSource?.toMillis ? tsSource.toMillis() : null;
+        setOtherLastSeenMs(visible ? tsMs : null);
       },
-      () => setOtherOnline(false),
+      () => {
+        setOtherOnline(false);
+        setOtherLastSeenMs(null);
+      },
     );
 
     return () => {
@@ -840,7 +876,7 @@ export function MessagesPage() {
                         {activeConnection.otherUser.displayName}
                       </h2>
                       <p className="text-[11px] text-[#85869C]">
-                        {otherTyping ? 'Typing...' : otherOnline ? 'Online' : 'Offline'}
+                        {formatLastSeenStatus(otherTyping, otherOnline, otherLastSeenMs)}
                       </p>
                     </div>
                   </div>
