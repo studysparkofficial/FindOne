@@ -3,14 +3,19 @@
   "version": "1.0.0",
   "private": true,
   "description": "FindOne — AI-Powered Human Connection Platform",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
   "scripts": {
-    "dev": "concurrently \"npm --prefix backend run dev\" \"npm --prefix frontend run dev\"",
+    "dev": "npm --prefix frontend run build && npm --prefix backend run dev",
     "build": "npm --prefix backend run build && npm --prefix frontend run build",
+    "start": "npm --prefix backend run start",
     "test": "npm --prefix backend test && npm --prefix frontend test",
     "lint": "npm --prefix backend run lint && npm --prefix frontend run lint",
     "typecheck": "npm --prefix backend run typecheck && npm --prefix frontend run typecheck"
   },
-  "devDependencies": {
-    "concurrently": "^9.1.2"
+  "dependencies": {
+    "@google/genai": "^3.7.0"
   }
 }

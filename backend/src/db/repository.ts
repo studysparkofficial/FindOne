@@ -56,6 +56,29 @@ function toPgVector(vec: number[] | null): string | null {
 // ============================================================================
 // In-Memory Fallback Store (Development / Testing without PostgreSQL)
 // ============================================================================
+export interface AiPersonaDbRecord {
+  userId: string;
+  firebaseUid: string;
+  displayName: string;
+  age: number;
+  city: string;
+  universityOrCenter: string;
+  neighborhood: string;
+  vibeSummary: string;
+  goalsText: string;
+  experienceText: string;
+  interests: string[];
+  createdAt: string;
+}
+
+export interface DiscoveryPacingState {
+  viewerKey: string;
+  realShownSinceAi: number;
+  nextAiAfter: number;
+  totalRealShown: number;
+  totalAiShown: number;
+}
+
 interface InMemoryStore {
   users: Map<string, UserRecord>;
   usersByUid: Map<string, string>;
@@ -65,6 +88,10 @@ interface InMemoryStore {
   requests: Map<string, ConnectionRequestRecord>;
   notifications: Map<string, NotificationRecord[]>;
   reports: Array<{ id: string; reporterId: string; reportedUserId: string; reason: string; details: string; createdAt: string }>;
+  aiPersonas: Map<string, AiPersonaDbRecord>;
+  aiPersonasByUid: Map<string, string>;
+  aiExposures: Map<string, Array<{ aiUserId: string; aiDisplayName: string }>>;
+  discoveryPacing: Map<string, DiscoveryPacingState>;
 }
 
 const mem: InMemoryStore = {
@@ -76,7 +103,73 @@ const mem: InMemoryStore = {
   requests: new Map(),
   notifications: new Map(),
   reports: [],
+  aiPersonas: new Map(),
+  aiPersonasByUid: new Map(),
+  aiExposures: new Map(),
+  discoveryPacing: new Map(),
 };
+
+let aiTablesInitPromise: Promise<void> | null = null;
+
+async function ensureAiPersonaTables(): Promise<void> {
+  const pool = getPool();
+  if (!pool) return;
+  if (!aiTablesInitPromise) {
+    aiTablesInitPromise = (async () => {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS ai_personas (
+          user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          firebase_uid VARCHAR(128) NOT NULL UNIQUE,
+          display_name VARCHAR(80) NOT NULL,
+          age INT NOT NULL DEFAULT 21,
+          city VARCHAR(80) NOT NULL DEFAULT 'Delhi',
+          university_or_center VARCHAR(160) NOT NULL DEFAULT 'Delhi University',
+          neighborhood VARCHAR(120) NOT NULL DEFAULT 'North Campus',
+          vibe_summary TEXT NOT NULL DEFAULT '',
+          goals_text TEXT NOT NULL DEFAULT '',
+          experience_text TEXT NOT NULL DEFAULT '',
+          interests TEXT[] NOT NULL DEFAULT '{}',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS ai_persona_exposures (
+          viewer_key VARCHAR(160) NOT NULL,
+          ai_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          ai_display_name VARCHAR(80) NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (viewer_key, ai_user_id)
+        );
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_ai_persona_exposures_viewer
+          ON ai_persona_exposures (viewer_key, created_at DESC);
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS discovery_pacing (
+          viewer_key VARCHAR(160) PRIMARY KEY,
+          real_shown_since_ai INT NOT NULL DEFAULT 0,
+          next_ai_after INT NOT NULL DEFAULT 2,
+          total_real_shown INT NOT NULL DEFAULT 0,
+          total_ai_shown INT NOT NULL DEFAULT 0,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await pool.query(`
+        UPDATE profiles p
+        SET avatar_url = NULL, avatar_type = 'generated', updated_at = NOW()
+        FROM users u
+        WHERE p.user_id = u.id
+          AND u.firebase_uid LIKE 'ai-persona-%'
+          AND p.avatar_url IS NOT NULL;
+      `);
+    })().catch((err) => {
+      aiTablesInitPromise = null;
+      throw err;
+    });
+  }
+  await aiTablesInitPromise;
+}
 
 function seedDevInMemoryIfEmpty() {
   if (env.NODE_ENV === 'production' || mem.users.size > 0) return;
@@ -394,25 +487,39 @@ export async function upsertProfile(
   };
 }
 
-export async function listDiscoverableCandidates(
-  queryEmbedding: number[] | null,
-  limit = 50,
-): Promise<DiscoverableCandidate[]> {
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function filterValidUuids(ids: string[]): string[] {
+  return Array.from(new Set(ids.filter((id) => UUID_RE.test(id))));
+}
+
+async function listDiscoverableCandidatesByKind(params: {
+  queryEmbedding: number[] | null;
+  limit: number;
+  excludedUserIds: string[];
+  aiOnly: boolean;
+}): Promise<DiscoverableCandidate[]> {
+  const { queryEmbedding, limit, excludedUserIds, aiOnly } = params;
+  const excludedSet = new Set(excludedUserIds);
   const pool = getPool();
+
   if (!pool) {
     seedDevInMemoryIfEmpty();
     const out: DiscoverableCandidate[] = [];
     for (const profile of mem.profiles.values()) {
       if (!profile.isDiscoverable || !profile.consentDiscoverable) continue;
+      if (excludedSet.has(profile.userId)) continue;
       const user = mem.users.get(profile.userId);
       if (!user || !user.isActive) continue;
+      const isAi = user.firebaseUid.startsWith('ai-persona-');
+      if (aiOnly ? !isAi : isAi) continue;
       out.push({
         userId: profile.userId,
         firebaseUid: user.firebaseUid,
         ageGroup: user.ageGroup,
         displayName: profile.displayName,
-        avatarUrl: profile.avatarUrl,
-        avatarType: profile.avatarType,
+        avatarUrl: isAi ? null : profile.avatarUrl,
+        avatarType: isAi ? 'generated' : profile.avatarType,
         goalsText: profile.goalsText,
         experienceText: profile.experienceText,
         interests: profile.interests,
@@ -428,6 +535,11 @@ export async function listDiscoverableCandidates(
   }
 
   const vecStr = toPgVector(queryEmbedding);
+  const validExcluded = filterValidUuids(excludedUserIds);
+  const uidPredicate = aiOnly
+    ? `u.firebase_uid LIKE 'ai-persona-%'`
+    : `u.firebase_uid NOT LIKE 'ai-persona-%'`;
+
   const res = await pool.query(
     `SELECT p.user_id, u.firebase_uid, u.age_group, p.display_name, p.avatar_url,
             p.avatar_type, p.goals_text, p.experience_text, p.interests,
@@ -442,9 +554,11 @@ export async function listDiscoverableCandidates(
      WHERE p.is_discoverable = TRUE
        AND p.consent_discoverable = TRUE
        AND u.is_active = TRUE
+       AND ${uidPredicate}
+       AND (cardinality($3::uuid[]) = 0 OR NOT (p.user_id = ANY($3::uuid[])))
      ORDER BY vector_similarity DESC NULLS LAST, p.updated_at DESC
      LIMIT $2`,
-    [vecStr, limit],
+    [vecStr, limit, validExcluded],
   );
 
   return res.rows.map((r) => ({
@@ -452,8 +566,8 @@ export async function listDiscoverableCandidates(
     firebaseUid: r.firebase_uid,
     ageGroup: r.age_group,
     displayName: r.display_name,
-    avatarUrl: r.avatar_url,
-    avatarType: r.avatar_type,
+    avatarUrl: aiOnly ? null : r.avatar_url,
+    avatarType: aiOnly ? 'generated' : r.avatar_type,
     goalsText: r.goals_text,
     experienceText: r.experience_text ?? '',
     interests: r.interests ?? [],
@@ -465,6 +579,32 @@ export async function listDiscoverableCandidates(
     embedding: null,
     vectorSimilarity: typeof r.vector_similarity === 'number' ? r.vector_similarity : undefined,
   }));
+}
+
+export async function listDiscoverableCandidates(
+  queryEmbedding: number[] | null,
+  limit = 50,
+  excludedUserIds: string[] = [],
+): Promise<DiscoverableCandidate[]> {
+  return listDiscoverableCandidatesByKind({
+    queryEmbedding,
+    limit,
+    excludedUserIds,
+    aiOnly: false,
+  });
+}
+
+export async function listDiscoverableAiCandidates(
+  queryEmbedding: number[] | null,
+  limit = 20,
+  excludedUserIds: string[] = [],
+): Promise<DiscoverableCandidate[]> {
+  return listDiscoverableCandidatesByKind({
+    queryEmbedding,
+    limit,
+    excludedUserIds,
+    aiOnly: true,
+  });
 }
 
 export async function getExcludedUserIdsForUser(userId: string): Promise<Set<string>> {
@@ -682,8 +822,8 @@ export async function listConnectionsForUser(userId: string): Promise<Connection
           userId: otherId,
           firebaseUid: otherUser.firebaseUid,
           displayName: otherProfile.displayName,
-          avatarUrl: otherProfile.avatarUrl,
-          avatarType: otherProfile.avatarType,
+          avatarUrl: otherUser.firebaseUid.startsWith('ai-persona-') ? null : otherProfile.avatarUrl,
+          avatarType: otherUser.firebaseUid.startsWith('ai-persona-') ? 'generated' : otherProfile.avatarType,
           goalsText: otherProfile.goalsText,
           experienceText: otherProfile.experienceText,
           interests: otherProfile.interests,
@@ -728,8 +868,8 @@ export async function listConnectionsForUser(userId: string): Promise<Connection
       userId: r.other_user_id,
       firebaseUid: r.other_firebase_uid,
       displayName: r.display_name,
-      avatarUrl: r.avatar_url,
-      avatarType: r.avatar_type,
+      avatarUrl: String(r.other_firebase_uid || '').startsWith('ai-persona-') ? null : r.avatar_url,
+      avatarType: String(r.other_firebase_uid || '').startsWith('ai-persona-') ? 'generated' : r.avatar_type,
       goalsText: r.goals_text,
       experienceText: r.experience_text ?? '',
       interests: r.interests ?? [],
@@ -897,4 +1037,309 @@ export async function deleteUserAccount(userId: string): Promise<void> {
     return;
   }
   await pool.query(`DELETE FROM users WHERE id = $1`, [userId]);
+}
+
+export async function saveAiPersonaRecord(
+  persona: Omit<AiPersonaDbRecord, 'createdAt'>,
+): Promise<AiPersonaDbRecord> {
+  const pool = getPool();
+  const now = new Date().toISOString();
+  if (!pool) {
+    const rec: AiPersonaDbRecord = { ...persona, createdAt: now };
+    mem.aiPersonas.set(persona.userId, rec);
+    mem.aiPersonasByUid.set(persona.firebaseUid, persona.userId);
+    return rec;
+  }
+
+  await ensureAiPersonaTables();
+  const res = await pool.query(
+    `INSERT INTO ai_personas (
+       user_id, firebase_uid, display_name, age, city, university_or_center,
+       neighborhood, vibe_summary, goals_text, experience_text, interests
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     ON CONFLICT (user_id) DO UPDATE SET
+       display_name = EXCLUDED.display_name,
+       age = EXCLUDED.age,
+       city = EXCLUDED.city,
+       university_or_center = EXCLUDED.university_or_center,
+       neighborhood = EXCLUDED.neighborhood,
+       vibe_summary = EXCLUDED.vibe_summary,
+       goals_text = EXCLUDED.goals_text,
+       experience_text = EXCLUDED.experience_text,
+       interests = EXCLUDED.interests
+     RETURNING user_id, firebase_uid, display_name, age, city, university_or_center,
+               neighborhood, vibe_summary, goals_text, experience_text, interests, created_at`,
+    [
+      persona.userId,
+      persona.firebaseUid,
+      persona.displayName.slice(0, 80),
+      persona.age,
+      persona.city.slice(0, 80),
+      persona.universityOrCenter.slice(0, 160),
+      persona.neighborhood.slice(0, 120),
+      persona.vibeSummary,
+      persona.goalsText,
+      persona.experienceText,
+      persona.interests,
+    ],
+  );
+  const r = res.rows[0];
+  return {
+    userId: r.user_id,
+    firebaseUid: r.firebase_uid,
+    displayName: r.display_name,
+    age: r.age,
+    city: r.city,
+    universityOrCenter: r.university_or_center,
+    neighborhood: r.neighborhood,
+    vibeSummary: r.vibe_summary,
+    goalsText: r.goals_text,
+    experienceText: r.experience_text,
+    interests: r.interests ?? [],
+    createdAt: r.created_at.toISOString(),
+  };
+}
+
+export async function getAiPersonaByFirebaseUid(
+  firebaseUid: string,
+): Promise<AiPersonaDbRecord | null> {
+  const pool = getPool();
+  if (!pool) {
+    const id = mem.aiPersonasByUid.get(firebaseUid);
+    return id ? mem.aiPersonas.get(id) ?? null : null;
+  }
+  await ensureAiPersonaTables();
+  const res = await pool.query(
+    `SELECT user_id, firebase_uid, display_name, age, city, university_or_center,
+            neighborhood, vibe_summary, goals_text, experience_text, interests, created_at
+     FROM ai_personas WHERE firebase_uid = $1`,
+    [firebaseUid],
+  );
+  if (res.rowCount === 0) return null;
+  const r = res.rows[0];
+  return {
+    userId: r.user_id,
+    firebaseUid: r.firebase_uid,
+    displayName: r.display_name,
+    age: r.age,
+    city: r.city,
+    universityOrCenter: r.university_or_center,
+    neighborhood: r.neighborhood,
+    vibeSummary: r.vibe_summary,
+    goalsText: r.goals_text,
+    experienceText: r.experience_text,
+    interests: r.interests ?? [],
+    createdAt: r.created_at.toISOString(),
+  };
+}
+
+export async function getAiPersonaByUserId(
+  userId: string,
+): Promise<AiPersonaDbRecord | null> {
+  const pool = getPool();
+  if (!pool) {
+    return mem.aiPersonas.get(userId) ?? null;
+  }
+  await ensureAiPersonaTables();
+  const res = await pool.query(
+    `SELECT user_id, firebase_uid, display_name, age, city, university_or_center,
+            neighborhood, vibe_summary, goals_text, experience_text, interests, created_at
+     FROM ai_personas WHERE user_id = $1`,
+    [userId],
+  );
+  if (res.rowCount === 0) return null;
+  const r = res.rows[0];
+  return {
+    userId: r.user_id,
+    firebaseUid: r.firebase_uid,
+    displayName: r.display_name,
+    age: r.age,
+    city: r.city,
+    universityOrCenter: r.university_or_center,
+    neighborhood: r.neighborhood,
+    vibeSummary: r.vibe_summary,
+    goalsText: r.goals_text,
+    experienceText: r.experience_text,
+    interests: r.interests ?? [],
+    createdAt: r.created_at.toISOString(),
+  };
+}
+
+export async function getSeenAiExposures(
+  viewerKeys: string[],
+): Promise<{ userIds: string[]; displayNames: string[] }> {
+  const cleanKeys = Array.from(new Set(viewerKeys.map((k) => k.trim()).filter(Boolean)));
+  if (cleanKeys.length === 0) {
+    return { userIds: [], displayNames: [] };
+  }
+
+  const pool = getPool();
+  if (!pool) {
+    const idSet = new Set<string>();
+    const nameSet = new Set<string>();
+    for (const key of cleanKeys) {
+      for (const item of mem.aiExposures.get(key) ?? []) {
+        idSet.add(item.aiUserId);
+        nameSet.add(item.aiDisplayName);
+      }
+    }
+    return { userIds: Array.from(idSet), displayNames: Array.from(nameSet) };
+  }
+
+  await ensureAiPersonaTables();
+  const res = await pool.query(
+    `SELECT DISTINCT ai_user_id, ai_display_name
+     FROM ai_persona_exposures
+     WHERE viewer_key = ANY($1::text[])`,
+    [cleanKeys],
+  );
+  return {
+    userIds: res.rows.map((r) => String(r.ai_user_id)),
+    displayNames: res.rows.map((r) => String(r.ai_display_name)),
+  };
+}
+
+export async function recordAiExposure(params: {
+  viewerKeys: string[];
+  aiUserId: string;
+  aiDisplayName?: string;
+}): Promise<void> {
+  const cleanKeys = Array.from(new Set(params.viewerKeys.map((k) => k.trim()).filter(Boolean)));
+  if (cleanKeys.length === 0) return;
+
+  const pool = getPool();
+  if (!pool) {
+    const name =
+      params.aiDisplayName ??
+      mem.aiPersonas.get(params.aiUserId)?.displayName ??
+      mem.profiles.get(params.aiUserId)?.displayName ??
+      'AI Persona';
+    for (const key of cleanKeys) {
+      const list = mem.aiExposures.get(key) ?? [];
+      if (!list.some((x) => x.aiUserId === params.aiUserId)) {
+        list.push({ aiUserId: params.aiUserId, aiDisplayName: name });
+        mem.aiExposures.set(key, list);
+      }
+    }
+    return;
+  }
+
+  await ensureAiPersonaTables();
+  let resolvedName = params.aiDisplayName;
+  if (!resolvedName) {
+    const profile = await getProfileByUserId(params.aiUserId);
+    resolvedName = profile?.displayName ?? 'Match';
+  }
+  for (const key of cleanKeys) {
+    await pool.query(
+      `INSERT INTO ai_persona_exposures (viewer_key, ai_user_id, ai_display_name)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (viewer_key, ai_user_id) DO NOTHING`,
+      [key.slice(0, 160), params.aiUserId, resolvedName.slice(0, 80)],
+    );
+  }
+}
+
+function pickNextAiThreshold(): number {
+  return crypto.randomInt(2, 4); // 2 or 3 real users before interleaving an AI profile
+}
+
+export async function getDiscoveryPacing(viewerKey: string): Promise<DiscoveryPacingState> {
+  const cleanKey = viewerKey.trim().slice(0, 160) || 'anon';
+  const pool = getPool();
+
+  if (!pool) {
+    const existing = mem.discoveryPacing.get(cleanKey);
+    if (existing) return existing;
+    const created: DiscoveryPacingState = {
+      viewerKey: cleanKey,
+      realShownSinceAi: 0,
+      nextAiAfter: pickNextAiThreshold(),
+      totalRealShown: 0,
+      totalAiShown: 0,
+    };
+    mem.discoveryPacing.set(cleanKey, created);
+    return created;
+  }
+
+  await ensureAiPersonaTables();
+  const initialThreshold = pickNextAiThreshold();
+  const res = await pool.query(
+    `INSERT INTO discovery_pacing (viewer_key, real_shown_since_ai, next_ai_after, total_real_shown, total_ai_shown)
+     VALUES ($1, 0, $2, 0, 0)
+     ON CONFLICT (viewer_key) DO UPDATE SET viewer_key = discovery_pacing.viewer_key
+     RETURNING viewer_key, real_shown_since_ai, next_ai_after, total_real_shown, total_ai_shown`,
+    [cleanKey, initialThreshold],
+  );
+  const r = res.rows[0];
+  return {
+    viewerKey: r.viewer_key,
+    realShownSinceAi: Number(r.real_shown_since_ai ?? 0),
+    nextAiAfter: Math.max(2, Math.min(3, Number(r.next_ai_after ?? 2))),
+    totalRealShown: Number(r.total_real_shown ?? 0),
+    totalAiShown: Number(r.total_ai_shown ?? 0),
+  };
+}
+
+export async function recordDiscoveryShown(
+  viewerKey: string,
+  kind: 'real' | 'ai',
+): Promise<DiscoveryPacingState> {
+  const cleanKey = viewerKey.trim().slice(0, 160) || 'anon';
+  const pool = getPool();
+  const nextThreshold = pickNextAiThreshold();
+
+  if (!pool) {
+    const cur = await getDiscoveryPacing(cleanKey);
+    const updated: DiscoveryPacingState =
+      kind === 'real'
+        ? {
+            ...cur,
+            realShownSinceAi: cur.realShownSinceAi + 1,
+            totalRealShown: cur.totalRealShown + 1,
+          }
+        : {
+            ...cur,
+            realShownSinceAi: 0,
+            nextAiAfter: nextThreshold,
+            totalAiShown: cur.totalAiShown + 1,
+          };
+    mem.discoveryPacing.set(cleanKey, updated);
+    return updated;
+  }
+
+  await ensureAiPersonaTables();
+  const res =
+    kind === 'real'
+      ? await pool.query(
+          `INSERT INTO discovery_pacing (viewer_key, real_shown_since_ai, next_ai_after, total_real_shown, total_ai_shown)
+           VALUES ($1, 1, $2, 1, 0)
+           ON CONFLICT (viewer_key) DO UPDATE SET
+             real_shown_since_ai = discovery_pacing.real_shown_since_ai + 1,
+             total_real_shown = discovery_pacing.total_real_shown + 1,
+             updated_at = NOW()
+           RETURNING viewer_key, real_shown_since_ai, next_ai_after, total_real_shown, total_ai_shown`,
+          [cleanKey, nextThreshold],
+        )
+      : await pool.query(
+          `INSERT INTO discovery_pacing (viewer_key, real_shown_since_ai, next_ai_after, total_real_shown, total_ai_shown)
+           VALUES ($1, 0, $2, 0, 1)
+           ON CONFLICT (viewer_key) DO UPDATE SET
+             real_shown_since_ai = 0,
+             next_ai_after = $2,
+             total_ai_shown = discovery_pacing.total_ai_shown + 1,
+             updated_at = NOW()
+           RETURNING viewer_key, real_shown_since_ai, next_ai_after, total_real_shown, total_ai_shown`,
+          [cleanKey, nextThreshold],
+        );
+
+  const r = res.rows[0];
+  return {
+    viewerKey: r.viewer_key,
+    realShownSinceAi: Number(r.real_shown_since_ai ?? 0),
+    nextAiAfter: Math.max(2, Math.min(3, Number(r.next_ai_after ?? 2))),
+    totalRealShown: Number(r.total_real_shown ?? 0),
+    totalAiShown: Number(r.total_ai_shown ?? 0),
+  };
 }

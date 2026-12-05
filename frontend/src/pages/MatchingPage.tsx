@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { AmbientCanvas } from '../components/AmbientCanvas';
@@ -13,17 +13,22 @@ const STATUS_MESSAGES = [
 
 export function MatchingPage() {
   const navigate = useNavigate();
-  const { onboardingDraft, skippedIds, firebaseUser, profile } = useAuth();
+  const { onboardingDraft, skippedIds, firebaseUser, profile, loadingAuth, setPendingMatch } =
+    useAuth();
   const [stageIndex, setStageIndex] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const startedRef = useRef(false);
 
   useEffect(() => {
+    if (loadingAuth || startedRef.current) return;
+
     const hasGoals = Boolean(onboardingDraft.goalsText.trim() || profile?.goalsText.trim());
     if (!hasGoals) {
       navigate('/onboarding', { replace: true });
       return;
     }
 
+    startedRef.current = true;
     let cancelled = false;
     const interval = setInterval(() => {
       setStageIndex((i) => Math.min(i + 1, STATUS_MESSAGES.length - 1));
@@ -37,6 +42,7 @@ export function MatchingPage() {
           excludeUserIds: skippedIds,
         });
         if (cancelled) return;
+        setPendingMatch(result.match);
         setStageIndex(2);
         navigate('/discover', {
           replace: true,
@@ -44,7 +50,16 @@ export function MatchingPage() {
         });
       } catch (err) {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : 'Unable to search for matches right now.');
+        const raw = err instanceof Error ? err.message : '';
+        if (/RESOURCE_EXHAUSTED|quota|rate.?limit|429|generativelanguage|openai|api key/i.test(raw)) {
+          setPendingMatch(null);
+          navigate('/discover', {
+            replace: true,
+            state: { initialMatch: null },
+          });
+          return;
+        }
+        setError(raw || 'Unable to search for matches right now.');
       }
     })();
 
@@ -52,7 +67,15 @@ export function MatchingPage() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [firebaseUser, navigate, onboardingDraft, profile, skippedIds]);
+  }, [
+    firebaseUser,
+    loadingAuth,
+    navigate,
+    onboardingDraft,
+    profile,
+    setPendingMatch,
+    skippedIds,
+  ]);
 
   return (
     <div className="relative flex min-h-screen flex-col items-center justify-center px-6">

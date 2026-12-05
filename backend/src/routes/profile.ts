@@ -8,7 +8,7 @@ import {
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 import { createEmbeddingProvider } from '../services/ai/providers.js';
 import { buildProfileEmbeddingText } from '../services/matching.js';
-import { createPresignedImageUpload } from '../services/s3.js';
+import { createPresignedMediaUpload } from '../services/gcs.js';
 import { sanitizeStringArray, sanitizeText } from '../utils/sanitize.js';
 
 export const profileRouter = Router();
@@ -30,9 +30,23 @@ profileRouter.get('/me', async (req: AuthenticatedRequest, res) => {
   });
 });
 
+const avatarUrlSchema = z
+  .string()
+  .max(200000)
+  .refine(
+    (val) =>
+      val.startsWith('/api/media/') ||
+      /^https?:\/\//i.test(val) ||
+      /^data:image\/(jpeg|png|webp|gif);base64,/i.test(val),
+    { message: 'Invalid avatar URL' },
+  )
+  .nullable()
+  .optional()
+  .default(null);
+
 const upsertProfileSchema = z.object({
   displayName: z.string().min(1).max(80),
-  avatarUrl: z.string().url().max(1000).nullable().optional().default(null),
+  avatarUrl: avatarUrlSchema,
   avatarType: z.enum(['uploaded', 'generated']).optional().default('generated'),
   goalsText: z.string().min(10).max(2000),
   experienceText: z.string().max(2000).optional().default(''),
@@ -121,7 +135,7 @@ profileRouter.post('/avatar-upload-url', async (req: AuthenticatedRequest, res) 
   }
 
   try {
-    const signed = await createPresignedImageUpload({
+    const signed = await createPresignedMediaUpload({
       userId: req.authUser!.id,
       folder: 'avatars',
       contentType: parsed.data.contentType,
@@ -129,7 +143,7 @@ profileRouter.post('/avatar-upload-url', async (req: AuthenticatedRequest, res) 
     });
     if (!signed) {
       res.status(503).json({
-        error: 'S3 media storage is not configured on the server.',
+        error: 'Google Cloud Storage is not configured on the server.',
       });
       return;
     }

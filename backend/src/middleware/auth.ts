@@ -39,7 +39,8 @@ export async function requireAuth(
     }
     req.authUser = user;
     next();
-  } catch {
+  } catch (err) {
+    console.warn('[FindOne Auth Warning]', err instanceof Error ? err.message : err);
     res.status(401).json({ error: 'Invalid or expired authentication token' });
   }
 }

@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
@@ -10,13 +13,35 @@ import { mediaRouter } from './routes/media.js';
 import { profileRouter } from './routes/profile.js';
 import { safetyRouter } from './routes/safety.js';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendDistDir = path.resolve(__dirname, '../../frontend/dist');
+
 export function createApp() {
   const app = express();
 
-  app.use(helmet());
+  app.set('trust proxy', 1);
+
+  app.use(
+    helmet({
+      contentSecurityPolicy: false,
+      crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: false,
+      xFrameOptions: false,
+    }),
+  );
+
+  const allowedOrigins = env.FRONTEND_ORIGIN
+    ? env.FRONTEND_ORIGIN.split(',')
+        .map((o) => o.trim())
+        .filter(Boolean)
+    : [];
+  const onlyLocalhostOrigins =
+    allowedOrigins.length > 0 &&
+    allowedOrigins.every((o) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(o));
+
   app.use(
     cors({
-      origin: env.FRONTEND_ORIGIN.split(',').map((o) => o.trim()),
+      origin: allowedOrigins.length > 0 && !onlyLocalhostOrigins ? allowedOrigins : true,
       credentials: true,
     }),
   );
@@ -27,10 +52,25 @@ export function createApp() {
     max: env.RATE_LIMIT_MAX_REQUESTS,
     standardHeaders: true,
     legacyHeaders: false,
+    skip: (req) =>
+      (req.method === 'GET' &&
+        (req.path.startsWith('/media/files/') ||
+          req.path.startsWith('/media/gcs/') ||
+          req.path.startsWith('/media/persona/'))) ||
+      req.path.startsWith('/media/chunks'),
     message: { error: 'Too many requests, please try again shortly.' },
   });
 
+  const chunkLimiter = rateLimit({
+    windowMs: env.RATE_LIMIT_WINDOW_MS,
+    max: 3000,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many upload chunk requests, please slow down.' },
+  });
+
   app.use('/api', apiLimiter);
+  app.use('/api/media/chunks', chunkLimiter);
 
   app.use('/api/health', healthRouter);
   app.use('/api/match', matchRouter);
@@ -39,9 +79,29 @@ export function createApp() {
   app.use('/api/safety', safetyRouter);
   app.use('/api/media', mediaRouter);
 
-  app.use((_req, res) => {
+  app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
   });
+
+  if (fs.existsSync(frontendDistDir)) {
+    app.use(
+      express.static(frontendDistDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-store');
+          }
+        },
+      }),
+    );
+    app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.sendFile(path.join(frontendDistDir, 'index.html'));
+    });
+  } else {
+    app.use((_req, res) => {
+      res.status(404).json({ error: 'Not found' });
+    });
+  }
 
   app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     console.error('[FindOne API Error]', err.message);

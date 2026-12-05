@@ -7,20 +7,19 @@ FindOne is an AI-powered human connection platform that connects people who shar
 ## Architecture Overview
 
 - **Frontend (`frontend/`)**: React 18, TypeScript, Vite, Tailwind CSS, Framer Motion, Firebase Auth & Firestore.
-- **Backend (`backend/`)**: Node.js, Express, TypeScript, PostgreSQL + `pgvector`, Firebase Admin SDK, AWS S3 presigned URLs, configurable AI providers (OpenAI, Gemini, or local semantic fallback).
+- **Backend (`backend/`)**: Node.js, Express, TypeScript, PostgreSQL + `pgvector`, Firebase Admin SDK, Google Cloud Storage (`@google-cloud/storage`), configurable AI providers (Google Gemini, OpenAI, or local semantic fallback).
 - **Database (`database/`)**: PostgreSQL + `pgvector` schema (`schema.sql`) and development-only sample profiles (`seed.dev.sql`).
 - **Firebase (`firebase/`)**: Strict participant-only Firestore security rules (`firestore.rules`) and composite indexes (`firestore.indexes.json`).
-- **Deployment (`amplify.yml`, `docs/`)**: AWS Amplify frontend hosting + backend/database/S3 setup guide.
+- **Deployment (`docs/`)**: Google Cloud Run, Cloud SQL for PostgreSQL + `pgvector`, and Google Cloud Storage setup guide.
 
 ## Quick Start
 
-1. Copy `.env.example` values into `backend/.env` and `frontend/.env`.
+1. Copy `.env.example` values into your environment.
 2. Install dependencies:
    ```bash
-   npm --prefix backend install
-   npm --prefix frontend install
+   npm install
    ```
-3. Run development servers:
+3. Run development server:
    ```bash
    npm run dev
    ```

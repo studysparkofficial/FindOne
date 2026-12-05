@@ -361,22 +361,123 @@ export class GeminiExplanationProvider implements ExplanationProvider {
   }
 }
 
-export function createEmbeddingProvider(): EmbeddingProvider {
-  if (env.AI_EMBEDDING_PROVIDER === 'openai' && env.OPENAI_API_KEY) {
-    return new OpenAIEmbeddingProvider(env.OPENAI_API_KEY, env.OPENAI_EMBEDDING_MODEL);
+export class FailoverEmbeddingProvider implements EmbeddingProvider {
+  readonly name: string;
+  private readonly local = new LocalSemanticEmbeddingProvider();
+
+  constructor(private readonly prefer: 'gemini-first' | 'openai-first') {
+    this.name = prefer === 'openai-first' ? 'failover:openai-gemini-local' : 'failover:gemini-openai-local';
   }
-  if (env.AI_EMBEDDING_PROVIDER === 'gemini' && env.GEMINI_API_KEY) {
-    return new GeminiEmbeddingProvider(env.GEMINI_API_KEY, env.GEMINI_EMBEDDING_MODEL);
+
+  async embed(text: string): Promise<number[]> {
+    const {
+      runWithGeminiToOpenAiFailover,
+      getGeminiApiKeys,
+      getOpenAiApiKeys,
+    } = await import('./failover.js');
+
+    if (getGeminiApiKeys().length === 0 && getOpenAiApiKeys().length === 0) {
+      return this.local.embed(text);
+    }
+
+    try {
+      const res = await runWithGeminiToOpenAiFailover({
+        prefer: this.prefer,
+        runGemini: (key) =>
+          new GeminiEmbeddingProvider(key, env.GEMINI_EMBEDDING_MODEL).embed(text),
+        runOpenAI: (key) =>
+          new OpenAIEmbeddingProvider(key, env.OPENAI_EMBEDDING_MODEL).embed(text),
+      });
+      return res.value;
+    } catch {
+      return this.local.embed(text);
+    }
+  }
+}
+
+export class FailoverExplanationProvider implements ExplanationProvider {
+  readonly name: string;
+  private readonly local = new LocalExplanationProvider();
+
+  constructor(private readonly prefer: 'gemini-first' | 'openai-first') {
+    this.name = prefer === 'openai-first' ? 'failover:openai-gemini-local' : 'failover:gemini-openai-local';
+  }
+
+  async explainMatch(input: MatchExplanationInput): Promise<string> {
+    const {
+      runWithGeminiToOpenAiFailover,
+      getGeminiApiKeys,
+      getOpenAiApiKeys,
+    } = await import('./failover.js');
+
+    if (getGeminiApiKeys().length === 0 && getOpenAiApiKeys().length === 0) {
+      return this.local.explainMatch(input);
+    }
+
+    try {
+      const res = await runWithGeminiToOpenAiFailover({
+        prefer: this.prefer,
+        runGemini: (key) =>
+          new GeminiExplanationProvider(key, env.GEMINI_CHAT_MODEL).explainMatch(input),
+        runOpenAI: (key) =>
+          new OpenAIExplanationProvider(key, env.OPENAI_CHAT_MODEL).explainMatch(input),
+      });
+      return res.value || (await this.local.explainMatch(input));
+    } catch {
+      return this.local.explainMatch(input);
+    }
+  }
+
+  async generateConversationStarters(input: MatchExplanationInput): Promise<string[]> {
+    const {
+      runWithGeminiToOpenAiFailover,
+      getGeminiApiKeys,
+      getOpenAiApiKeys,
+    } = await import('./failover.js');
+
+    if (getGeminiApiKeys().length === 0 && getOpenAiApiKeys().length === 0) {
+      return this.local.generateConversationStarters(input);
+    }
+
+    try {
+      const res = await runWithGeminiToOpenAiFailover({
+        prefer: this.prefer,
+        runGemini: (key) =>
+          new GeminiExplanationProvider(
+            key,
+            env.GEMINI_CHAT_MODEL,
+          ).generateConversationStarters(input),
+        runOpenAI: (key) =>
+          new OpenAIExplanationProvider(
+            key,
+            env.OPENAI_CHAT_MODEL,
+          ).generateConversationStarters(input),
+      });
+      return res.value.length > 0
+        ? res.value
+        : this.local.generateConversationStarters(input);
+    } catch {
+      return this.local.generateConversationStarters(input);
+    }
+  }
+}
+
+export function createEmbeddingProvider(): EmbeddingProvider {
+  if (env.AI_EMBEDDING_PROVIDER === 'openai') {
+    return new FailoverEmbeddingProvider('openai-first');
+  }
+  if (env.AI_EMBEDDING_PROVIDER === 'gemini') {
+    return new FailoverEmbeddingProvider('gemini-first');
   }
   return new LocalSemanticEmbeddingProvider();
 }
 
 export function createExplanationProvider(): ExplanationProvider {
-  if (env.AI_EXPLANATION_PROVIDER === 'openai' && env.OPENAI_API_KEY) {
-    return new OpenAIExplanationProvider(env.OPENAI_API_KEY, env.OPENAI_CHAT_MODEL);
+  if (env.AI_EXPLANATION_PROVIDER === 'openai') {
+    return new FailoverExplanationProvider('openai-first');
   }
-  if (env.AI_EXPLANATION_PROVIDER === 'gemini' && env.GEMINI_API_KEY) {
-    return new GeminiExplanationProvider(env.GEMINI_API_KEY, env.GEMINI_CHAT_MODEL);
+  if (env.AI_EXPLANATION_PROVIDER === 'gemini') {
+    return new FailoverExplanationProvider('gemini-first');
   }
   return new LocalExplanationProvider();
 }

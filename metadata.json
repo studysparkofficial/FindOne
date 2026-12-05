@@ -1,0 +1,8 @@
+{
+  "name": "FindOne — Somewhere, someone shares your dream",
+  "description": "FindOne — Somewhere, someone shares your dream. An AI-powered platform for meaningful human connections based on shared ambitions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

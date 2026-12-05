@@ -123,3 +123,30 @@ CREATE TABLE IF NOT EXISTS notifications (
 
 CREATE INDEX IF NOT EXISTS idx_notifications_user_unread
   ON notifications (user_id, is_read, created_at DESC);
+
+-- AI Persona Profiles & Exposure History (prevents repeating the same persona to a user)
+CREATE TABLE IF NOT EXISTS ai_personas (
+  user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  firebase_uid VARCHAR(128) NOT NULL UNIQUE,
+  display_name VARCHAR(80) NOT NULL,
+  age INT NOT NULL DEFAULT 21,
+  city VARCHAR(80) NOT NULL DEFAULT 'Delhi',
+  university_or_center VARCHAR(160) NOT NULL DEFAULT 'Delhi University',
+  neighborhood VARCHAR(120) NOT NULL DEFAULT 'North Campus',
+  vibe_summary TEXT NOT NULL DEFAULT '',
+  goals_text TEXT NOT NULL DEFAULT '',
+  experience_text TEXT NOT NULL DEFAULT '',
+  interests TEXT[] NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ai_persona_exposures (
+  viewer_key VARCHAR(160) NOT NULL,
+  ai_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  ai_display_name VARCHAR(80) NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (viewer_key, ai_user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_persona_exposures_viewer
+  ON ai_persona_exposures (viewer_key, created_at DESC);

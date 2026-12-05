@@ -21,3 +21,5 @@ npm-debug.log*
 .DS_Store
 coverage/
 .vite/
+.findone-media/
+backend/.findone-media/

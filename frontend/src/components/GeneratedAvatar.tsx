@@ -1,3 +1,5 @@
+import { useState } from 'react';
+
 interface GeneratedAvatarProps {
   name: string;
   avatarUrl?: string | null;
@@ -16,10 +18,18 @@ function hashName(name: string): number {
 
 const SIZE_CLASSES = {
   sm: 'h-9 w-9 text-xs',
-  md: 'h-12 w-12 text-sm',
-  lg: 'h-20 w-20 text-xl',
-  xl: 'h-28 w-28 text-2xl',
+  md: 'h-12 w-12 text-base',
+  lg: 'h-20 w-20 text-2xl',
+  xl: 'h-28 w-28 text-4xl',
 };
+
+export function getFirstNameInitial(name: string): string {
+  const cleaned = (name || '').trim();
+  if (!cleaned) return 'F';
+  const firstWord = cleaned.split(/\s+/)[0] || '';
+  const firstChar = Array.from(firstWord)[0];
+  return firstChar ? firstChar.toUpperCase() : 'F';
+}
 
 export function GeneratedAvatar({
   name,
@@ -27,14 +37,16 @@ export function GeneratedAvatar({
   size = 'md',
   className = '',
 }: GeneratedAvatarProps) {
+  const [imgFailed, setImgFailed] = useState(false);
   const sizeClass = SIZE_CLASSES[size];
 
-  if (avatarUrl) {
+  if (avatarUrl && !imgFailed) {
     return (
       <img
         src={avatarUrl}
         alt={name}
         loading="lazy"
+        onError={() => setImgFailed(true)}
         className={`${sizeClass} rounded-full object-cover ring-2 ring-[#B9A4FA]/30 ${className}`}
       />
     );
@@ -42,12 +54,7 @@ export function GeneratedAvatar({
 
   const h = hashName(name || 'FindOne');
   const angle = h % 360;
-  const initials = (name || 'F')
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() ?? '')
-    .join('');
+  const initial = getFirstNameInitial(name);
 
   return (
     <div
@@ -65,7 +72,7 @@ export function GeneratedAvatar({
         <circle cx={(h % 50) + 15} cy={((h >> 3) % 50) + 15} r="18" fill="#B9A4FA" fillOpacity="0.25" />
         <circle cx={((h >> 6) % 50) + 15} cy={((h >> 9) % 50) + 15} r="10" fill="#F4EFFF" fillOpacity="0.25" />
       </svg>
-      <span className="relative z-10 tracking-wide">{initials || 'F'}</span>
+      <span className="relative z-10 tracking-wide">{initial}</span>
     </div>
   );
 }

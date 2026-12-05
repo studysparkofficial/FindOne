@@ -279,3 +279,43 @@ export async function rankAndExplainMatches(params: {
 
   return results;
 }
+
+export interface PacingSelectionParams {
+  pacing: { realShownSinceAi: number; nextAiAfter: number };
+  allowAi: boolean;
+  findRealMatch: () => Promise<PublicMatchResult | null>;
+  findAiMatch: () => Promise<PublicMatchResult | null>;
+}
+
+export async function selectNextMatchWithPacing(
+  params: PacingSelectionParams,
+): Promise<{ match: PublicMatchResult | null; kind: 'real' | 'ai' | null }> {
+  const preferAiTurn =
+    params.allowAi && params.pacing.realShownSinceAi >= params.pacing.nextAiAfter;
+
+  if (preferAiTurn) {
+    const aiMatch = await params.findAiMatch();
+    if (aiMatch) {
+      return { match: aiMatch, kind: 'ai' };
+    }
+    const realFallback = await params.findRealMatch();
+    if (realFallback) {
+      return { match: realFallback, kind: 'real' };
+    }
+    return { match: null, kind: null };
+  }
+
+  const realMatch = await params.findRealMatch();
+  if (realMatch) {
+    return { match: realMatch, kind: 'real' };
+  }
+
+  if (params.allowAi) {
+    const aiFallback = await params.findAiMatch();
+    if (aiFallback) {
+      return { match: aiFallback, kind: 'ai' };
+    }
+  }
+
+  return { match: null, kind: null };
+}

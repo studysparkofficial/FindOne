@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { ArrowRight, CheckCircle2, Compass, HeartHandshake, Sparkles } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Compass, HeartHandshake, RefreshCw, Sparkles } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { AuthModal } from '../components/AuthModal';
 import { GeneratedAvatar } from '../components/GeneratedAvatar';
 import { useAuth } from '../context/AuthContext';
+import { useNotifications } from '../context/NotificationsContext';
 import { discoverMatch, sendConnectionRequest, skipMatch } from '../services/api';
 import type { MatchProfile } from '../types';
 
@@ -15,6 +16,7 @@ export function DiscoverPage() {
   const {
     firebaseUser,
     profile,
+    loadingAuth,
     onboardingDraft,
     skippedIds,
     addSkippedId,
@@ -22,6 +24,7 @@ export function DiscoverPage() {
     setPendingMatch,
     syncOnboardingToProfile,
   } = useAuth();
+  const { refreshConnectionsCount } = useNotifications();
 
   const stateMatch = (location.state as { initialMatch?: MatchProfile | null } | null)?.initialMatch;
 
@@ -33,46 +36,66 @@ export function DiscoverPage() {
   const [consentChecked, setConsentChecked] = useState(true);
   const [sending, setSending] = useState(false);
   const [sentSuccess, setSentSuccess] = useState<string | null>(null);
+  const [acceptedConv, setAcceptedConv] = useState<{ conversationId: string; name: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const skippedIdsRef = useRef<string[]>(skippedIds);
+  useEffect(() => {
+    skippedIdsRef.current = skippedIds;
+  }, [skippedIds]);
+
+  const initialFetchDoneRef = useRef<boolean>(Boolean(stateMatch || pendingMatch));
 
   const loadNextMatch = useCallback(
     async (extraExclude?: string) => {
       setLoading(true);
       setError(null);
       setSentSuccess(null);
+      setAcceptedConv(null);
       try {
-        const exclude = extraExclude ? [...skippedIds, extraExclude] : skippedIds;
+        const exclude = extraExclude
+          ? Array.from(new Set([...skippedIdsRef.current, extraExclude]))
+          : skippedIdsRef.current;
         const res = await discoverMatch({
           draft: firebaseUser && profile ? undefined : onboardingDraft,
           excludeUserIds: exclude,
         });
         setMatch(res.match);
+        setPendingMatch(res.match);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to load matches right now.');
+        const raw = err instanceof Error ? err.message : '';
+        if (/RESOURCE_EXHAUSTED|quota|rate.?limit|429|generativelanguage|openai|api key/i.test(raw)) {
+          setMatch(null);
+          setPendingMatch(null);
+        } else {
+          setError(raw || 'Unable to load matches right now.');
+        }
       } finally {
         setLoading(false);
       }
     },
-    [firebaseUser, onboardingDraft, profile, skippedIds],
+    [firebaseUser, onboardingDraft, profile, setPendingMatch],
   );
 
   useEffect(() => {
-    if (!stateMatch && !pendingMatch) {
-      if (onboardingDraft.goalsText.trim() || profile?.goalsText.trim()) {
-        loadNextMatch();
-      } else {
-        setLoading(false);
-      }
+    if (loadingAuth) return;
+    if (initialFetchDoneRef.current) return;
+
+    if (onboardingDraft.goalsText.trim() || profile?.goalsText.trim()) {
+      initialFetchDoneRef.current = true;
+      void loadNextMatch();
+    } else {
+      setLoading(false);
     }
-  }, [loadNextMatch, onboardingDraft.goalsText, pendingMatch, profile?.goalsText, stateMatch]);
+  }, [loadNextMatch, loadingAuth, onboardingDraft.goalsText, profile?.goalsText]);
 
   const handleDiscoverAnother = async () => {
     if (!match) return;
-    addSkippedId(match.userId);
-    if (firebaseUser) {
-      skipMatch(match.userId).catch(() => undefined);
-    }
-    await loadNextMatch(match.userId);
+    const currentId = match.userId;
+    addSkippedId(currentId);
+    setPendingMatch(null);
+    skipMatch(currentId).catch(() => undefined);
+    await loadNextMatch(currentId);
   };
 
   const handleConnectClick = () => {
@@ -100,8 +123,14 @@ export function DiscoverPage() {
       if (!profile) {
         await syncOnboardingToProfile(consentChecked);
       }
-      await sendConnectionRequest(match.userId, introMessage.trim());
-      setSentSuccess(`Connection request sent to ${match.displayName}.`);
+      const res = await sendConnectionRequest(match.userId, introMessage.trim());
+      if (res.autoAccepted && res.conversationId) {
+        setAcceptedConv({ conversationId: res.conversationId, name: match.displayName });
+        setSentSuccess(`You and ${match.displayName} are now connected!`);
+      } else {
+        setSentSuccess(`Connection request sent to ${match.displayName}.`);
+      }
+      void refreshConnectionsCount();
       setPendingMatch(null);
       setConnectModalOpen(false);
       setIntroMessage('');
@@ -133,13 +162,31 @@ export function DiscoverPage() {
               {sentSuccess}
             </h2>
             <p className="mt-2 text-sm text-[#5A5B70] dark:text-[#85869C]">
-              We&apos;ll notify you as soon as they accept so you can start a private conversation.
+              {acceptedConv
+                ? 'Jump straight into your private conversation whenever you are ready.'
+                : "We'll notify you as soon as they accept so you can start a private conversation."}
             </p>
             <div className="mt-7 flex flex-wrap justify-center gap-3">
+              {acceptedConv && (
+                <button
+                  type="button"
+                  onClick={() => navigate(`/messages?c=${encodeURIComponent(acceptedConv.conversationId)}`)}
+                  className="min-h-[46px] rounded-full bg-[#B9A4FA] px-6 text-sm font-semibold text-[#10111A] hover:bg-[#D5C9FC]"
+                >
+                  Message {acceptedConv.name}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => loadNextMatch(match?.userId)}
-                className="min-h-[46px] rounded-full bg-[#B9A4FA] px-6 text-sm font-semibold text-[#10111A] hover:bg-[#D5C9FC]"
+                onClick={() => {
+                  if (match?.userId) addSkippedId(match.userId);
+                  void loadNextMatch(match?.userId);
+                }}
+                className={`min-h-[46px] rounded-full px-6 text-sm ${
+                  acceptedConv
+                    ? 'border border-black/10 font-medium text-[#5A5B70] dark:border-white/15 dark:text-[#F4EFFF]'
+                    : 'bg-[#B9A4FA] font-semibold text-[#10111A] hover:bg-[#D5C9FC]'
+                }`}
               >
                 Discover Someone Else
               </button>
@@ -163,14 +210,22 @@ export function DiscoverPage() {
               No new matches right now
             </h2>
             <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[#5A5B70] dark:text-[#85869C]">
-              We only show real, discoverable people who genuinely align with your ambitions. Try
-              refining your goals or create your profile so others sharing your dream can find you.
+              {error ||
+                'We prioritize real, discoverable people who align with your ambitions. Try checking again shortly or refining your goals so others can find you.'}
             </p>
             <div className="mt-7 flex flex-wrap justify-center gap-3">
               <button
                 type="button"
+                onClick={() => void loadNextMatch()}
+                className="inline-flex min-h-[46px] items-center gap-2 rounded-full bg-[#B9A4FA] px-6 text-sm font-semibold text-[#10111A] hover:bg-[#D5C9FC]"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Check for Matches
+              </button>
+              <button
+                type="button"
                 onClick={() => navigate(firebaseUser ? '/profile' : '/onboarding')}
-                className="min-h-[46px] rounded-full bg-[#B9A4FA] px-6 text-sm font-semibold text-[#10111A] hover:bg-[#D5C9FC]"
+                className="min-h-[46px] rounded-full border border-black/10 px-6 text-sm font-medium text-[#5A5B70] dark:border-white/15 dark:text-[#F4EFFF]"
               >
                 {firebaseUser ? 'Update Goals & Preferences' : 'Adjust Preferences'}
               </button>

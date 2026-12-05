@@ -1,55 +1,92 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { LogOut, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { deleteMyAccount, saveMyProfile } from '../services/api';
+import type { UserProfile } from '../types';
 
 export function SettingsPage() {
   const navigate = useNavigate();
-  const { profile, refreshProfile, logout } = useAuth();
+  const { profile, setProfileOptimistic, clearUserLocalCache, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
-  const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const saveSeqRef = useRef(0);
+  const lastSyncedProfileRef = useRef<UserProfile | null>(null);
 
-  const toggleSetting = async (
+  const toggleSetting = (
     field: 'isDiscoverable' | 'consentAiMatching' | 'showOnlineStatus',
   ) => {
     if (!profile) return;
-    setBusy(true);
-    try {
-      const nextValue = !profile[field];
-      await saveMyProfile({
-        displayName: profile.displayName,
-        avatarUrl: profile.avatarUrl,
-        avatarType: profile.avatarType,
-        goalsText: profile.goalsText,
-        experienceText: profile.experienceText,
-        interests: profile.interests,
-        connectionPreferences: profile.connectionPreferences,
-        commitmentLevel: profile.commitmentLevel,
-        availability: profile.availability,
-        isDiscoverable: field === 'isDiscoverable' ? nextValue : profile.isDiscoverable,
-        consentDiscoverable:
-          field === 'isDiscoverable' ? nextValue || profile.consentDiscoverable : profile.consentDiscoverable,
-        consentAiMatching: field === 'consentAiMatching' ? nextValue : profile.consentAiMatching,
-        showOnlineStatus: field === 'showOnlineStatus' ? nextValue : profile.showOnlineStatus,
-      });
-      await refreshProfile();
-    } finally {
-      setBusy(false);
+    setError(null);
+
+    if (saveSeqRef.current === 0 || !lastSyncedProfileRef.current) {
+      lastSyncedProfileRef.current = profile;
     }
+
+    const nextValue = !profile[field];
+    const optimisticProfile: UserProfile = {
+      ...profile,
+      isDiscoverable: field === 'isDiscoverable' ? nextValue : profile.isDiscoverable,
+      consentDiscoverable:
+        field === 'isDiscoverable'
+          ? nextValue || profile.consentDiscoverable
+          : profile.consentDiscoverable,
+      consentAiMatching:
+        field === 'consentAiMatching' ? nextValue : profile.consentAiMatching,
+      showOnlineStatus: field === 'showOnlineStatus' ? nextValue : profile.showOnlineStatus,
+    };
+
+    // Flip UI state immediately without waiting for network roundtrip
+    setProfileOptimistic(optimisticProfile);
+    const seq = ++saveSeqRef.current;
+
+    void saveMyProfile({
+      displayName: optimisticProfile.displayName,
+      avatarUrl: optimisticProfile.avatarUrl,
+      avatarType: optimisticProfile.avatarType,
+      goalsText: optimisticProfile.goalsText,
+      experienceText: optimisticProfile.experienceText,
+      interests: optimisticProfile.interests,
+      connectionPreferences: optimisticProfile.connectionPreferences,
+      commitmentLevel: optimisticProfile.commitmentLevel,
+      availability: optimisticProfile.availability,
+      isDiscoverable: optimisticProfile.isDiscoverable,
+      consentDiscoverable: optimisticProfile.consentDiscoverable,
+      consentAiMatching: optimisticProfile.consentAiMatching,
+      showOnlineStatus: optimisticProfile.showOnlineStatus,
+    })
+      .then((res) => {
+        if (seq === saveSeqRef.current) {
+          lastSyncedProfileRef.current = res.profile;
+          setProfileOptimistic(res.profile);
+        }
+      })
+      .catch((err) => {
+        if (seq === saveSeqRef.current) {
+          if (lastSyncedProfileRef.current) {
+            setProfileOptimistic(lastSyncedProfileRef.current);
+          }
+          setError(err instanceof Error ? err.message : 'Unable to update settings');
+        }
+      });
   };
 
   const handleDeleteAccount = async () => {
-    setBusy(true);
+    setDeleting(true);
+    setError(null);
     try {
       await deleteMyAccount();
+      clearUserLocalCache();
       await logout();
       navigate('/');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete account right now');
     } finally {
-      setBusy(false);
+      setDeleting(false);
     }
   };
 
@@ -62,6 +99,12 @@ export function SettingsPage() {
         <p className="mt-1 text-sm text-[#5A5B70] dark:text-[#85869C]">
           You are always in control of your visibility and data.
         </p>
+
+        {error && (
+          <div className="mt-4 rounded-2xl border border-rose-400/30 bg-rose-500/10 p-4 text-xs text-rose-200">
+            {error}
+          </div>
+        )}
 
         <div className="mt-7 space-y-5">
           {/* Privacy Controls */}
@@ -82,7 +125,7 @@ export function SettingsPage() {
               </div>
               <button
                 type="button"
-                disabled={busy || !profile}
+                disabled={!profile}
                 onClick={() => toggleSetting('isDiscoverable')}
                 className={`min-h-[34px] w-14 rounded-full p-1 transition ${
                   profile?.isDiscoverable ? 'bg-[#B9A4FA]' : 'bg-white/15'
@@ -90,7 +133,7 @@ export function SettingsPage() {
                 aria-pressed={profile?.isDiscoverable}
               >
                 <div
-                  className={`h-6 w-6 rounded-full bg-[#10111A] transition-transform ${
+                  className={`h-6 w-6 rounded-full bg-[#10111A] transition-transform duration-150 ${
                     profile?.isDiscoverable ? 'translate-x-6' : 'translate-x-0'
                   }`}
                 />
@@ -108,7 +151,7 @@ export function SettingsPage() {
               </div>
               <button
                 type="button"
-                disabled={busy || !profile}
+                disabled={!profile}
                 onClick={() => toggleSetting('showOnlineStatus')}
                 className={`min-h-[34px] w-14 rounded-full p-1 transition ${
                   profile?.showOnlineStatus ? 'bg-[#B9A4FA]' : 'bg-white/15'
@@ -116,7 +159,7 @@ export function SettingsPage() {
                 aria-pressed={profile?.showOnlineStatus}
               >
                 <div
-                  className={`h-6 w-6 rounded-full bg-[#10111A] transition-transform ${
+                  className={`h-6 w-6 rounded-full bg-[#10111A] transition-transform duration-150 ${
                     profile?.showOnlineStatus ? 'translate-x-6' : 'translate-x-0'
                   }`}
                 />
@@ -202,7 +245,7 @@ export function SettingsPage() {
                     </button>
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={deleting}
                       onClick={handleDeleteAccount}
                       className="min-h-[40px] rounded-full bg-rose-500 px-4 text-xs font-semibold text-white"
                     >

@@ -7,11 +7,47 @@ import type {
 } from '../types/index.js';
 import { auth } from './firebase';
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/$/, '');
+function resolveApiBase(): string {
+  const configured = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/$/, '');
+  if (!configured) return '/api';
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(configured) &&
+      window.location.origin !== new URL(configured).origin
+    ) {
+      return '/api';
+    }
+  } catch {
+    return '/api';
+  }
+  return configured;
+}
+
+const API_BASE = resolveApiBase();
+const CLIENT_ID_STORAGE_KEY = 'findone_client_id';
+
+function getOrCreateClientId(): string {
+  try {
+    if (typeof window === 'undefined') return 'ssr-client';
+    let id = window.localStorage.getItem(CLIENT_ID_STORAGE_KEY);
+    if (!id) {
+      id =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      window.localStorage.setItem(CLIENT_ID_STORAGE_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'ephemeral-client';
+  }
+}
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'x-findone-client-id': getOrCreateClientId(),
   };
   if (auth?.currentUser) {
     const token = await auth.currentUser.getIdToken();
@@ -20,27 +56,59 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
   return headers;
 }
 
+async function parseJsonSafe<T>(res: Response): Promise<T> {
+  const text = await res.text();
+  if (!text) {
+    return {} as T;
+  }
+  if (/^\s*</.test(text)) {
+    throw new Error(
+      `API returned an HTML page instead of JSON (HTTP ${res.status}). Please refresh the page and try again.`,
+    );
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`Invalid JSON response from server (HTTP ${res.status}).`);
+  }
+}
+
+async function fetchWithHtmlRetry(
+  url: string,
+  initFactory: () => Promise<RequestInit>,
+): Promise<Response> {
+  const res = await fetch(url, await initFactory());
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    await new Promise((r) => setTimeout(r, 800));
+    return fetch(url, await initFactory());
+  }
+  return res;
+}
+
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: {
-      ...headers,
-      ...(init.headers as Record<string, string> | undefined),
-    },
+  const res = await fetchWithHtmlRetry(`${API_BASE}${path}`, async () => {
+    const headers = await getAuthHeaders();
+    return {
+      ...init,
+      headers: {
+        ...headers,
+        ...(init.headers as Record<string, string> | undefined),
+      },
+    };
   });
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
     try {
-      const body = (await res.json()) as { error?: string };
+      const body = await parseJsonSafe<{ error?: string }>(res);
       if (body.error) message = body.error;
     } catch {
-      // Ignore JSON parse error
+      // Ignore non-JSON error body
     }
     throw new Error(message);
   }
-  return (await res.json()) as T;
+  return parseJsonSafe<T>(res);
 }
 
 export async function discoverMatch(params: {
@@ -111,7 +179,7 @@ export async function deleteMyAccount(): Promise<void> {
 
 export async function getPresignedUploadUrl(
   kind: 'avatar' | 'chat',
-  contentType: 'image/jpeg' | 'image/png' | 'image/webp',
+  contentType: string,
   contentLength: number,
 ): Promise<{ uploadUrl: string; publicUrl: string; key: string }> {
   const endpoint = kind === 'avatar' ? '/profile/avatar-upload-url' : '/media/chat-upload-url';
@@ -121,21 +189,178 @@ export async function getPresignedUploadUrl(
   });
 }
 
+export interface MediaUploadProgress {
+  percent: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  chunkIndex: number;
+  totalChunks: number;
+}
+
+const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks
+const CHUNK_THRESHOLD_BYTES = 512 * 1024; // Use chunked upload for files > 512 KB
+
+function resolveReturnedMediaUrl(publicUrl: string): string {
+  if (publicUrl.startsWith('/') && /^https?:\/\//i.test(API_BASE)) {
+    return `${new URL(API_BASE).origin}${publicUrl}`;
+  }
+  return publicUrl;
+}
+
+async function uploadMediaSingleShot(
+  folder: 'avatars' | 'chat',
+  blob: Blob,
+  contentType: string,
+  onProgress?: (progress: MediaUploadProgress) => void,
+): Promise<string> {
+  const res = await fetchWithHtmlRetry(`${API_BASE}/media/upload?folder=${folder}`, async () => {
+    const headers = await getAuthHeaders();
+    headers['Content-Type'] = contentType;
+    return {
+      method: 'POST',
+      headers,
+      body: blob,
+    };
+  });
+
+  if (!res.ok) {
+    let message = `Media upload failed (${res.status})`;
+    try {
+      const body = await parseJsonSafe<{ error?: string }>(res);
+      if (body.error) message = body.error;
+    } catch {
+      // Ignore parse error
+    }
+    throw new Error(message);
+  }
+
+  onProgress?.({
+    percent: 100,
+    uploadedBytes: blob.size,
+    totalBytes: blob.size,
+    chunkIndex: 1,
+    totalChunks: 1,
+  });
+
+  const data = await parseJsonSafe<{ publicUrl: string }>(res);
+  return resolveReturnedMediaUrl(data.publicUrl);
+}
+
+async function uploadMediaInChunks(
+  folder: 'avatars' | 'chat',
+  blob: Blob,
+  contentType: string,
+  onProgress?: (progress: MediaUploadProgress) => void,
+): Promise<string> {
+  const totalSize = blob.size;
+  const provisionalTotalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE_BYTES));
+
+  const session = await apiFetch<{ uploadId: string; chunkSize: number }>('/media/chunks/init', {
+    method: 'POST',
+    body: JSON.stringify({
+      folder,
+      contentType,
+      totalSize,
+      totalChunks: provisionalTotalChunks,
+    }),
+  });
+
+  const chunkSize = session.chunkSize || CHUNK_SIZE_BYTES;
+  const totalChunks = Math.max(1, Math.ceil(totalSize / chunkSize));
+
+  try {
+    let uploadedBytes = 0;
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      const start = chunkIndex * chunkSize;
+      const end = Math.min(totalSize, start + chunkSize);
+      const chunkSlice = blob.slice(start, end);
+
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const headers = await getAuthHeaders();
+          headers['Content-Type'] = 'application/octet-stream';
+          const res = await fetch(`${API_BASE}/media/chunks/${session.uploadId}/${chunkIndex}`, {
+            method: 'PUT',
+            headers,
+            body: chunkSlice,
+          });
+          if (!res.ok) {
+            let msg = `Chunk ${chunkIndex + 1}/${totalChunks} failed (${res.status})`;
+            try {
+              const errBody = await parseJsonSafe<{ error?: string }>(res);
+              if (errBody.error) msg = errBody.error;
+            } catch {
+              // Ignore parse error
+            }
+            throw new Error(msg);
+          }
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+          }
+        }
+      }
+
+      if (lastErr) {
+        throw lastErr;
+      }
+
+      uploadedBytes = end;
+      onProgress?.({
+        percent: Math.min(99, Math.round((uploadedBytes / totalSize) * 100)),
+        uploadedBytes,
+        totalBytes: totalSize,
+        chunkIndex: chunkIndex + 1,
+        totalChunks,
+      });
+    }
+
+    const completed = await apiFetch<{ publicUrl: string }>(
+      `/media/chunks/${session.uploadId}/complete`,
+      { method: 'POST' },
+    );
+
+    onProgress?.({
+      percent: 100,
+      uploadedBytes: totalSize,
+      totalBytes: totalSize,
+      chunkIndex: totalChunks,
+      totalChunks,
+    });
+
+    return resolveReturnedMediaUrl(completed.publicUrl);
+  } catch (err) {
+    await apiFetch(`/media/chunks/${session.uploadId}`, { method: 'DELETE' }).catch(() => undefined);
+    throw err;
+  }
+}
+
 export async function uploadImageWithPresignedUrl(
   kind: 'avatar' | 'chat',
   blob: Blob,
 ): Promise<string> {
-  const contentType = (blob.type || 'image/webp') as 'image/jpeg' | 'image/png' | 'image/webp';
-  const { uploadUrl, publicUrl } = await getPresignedUploadUrl(kind, contentType, blob.size);
-  const putRes = await fetch(uploadUrl, {
-    method: 'PUT',
-    headers: { 'Content-Type': contentType },
-    body: blob,
-  });
-  if (!putRes.ok) {
-    throw new Error('Failed to upload image to storage');
+  const contentType = blob.type || 'image/webp';
+  const folder = kind === 'avatar' ? 'avatars' : 'chat';
+  if (blob.size > CHUNK_THRESHOLD_BYTES) {
+    return uploadMediaInChunks(folder, blob, contentType);
   }
-  return publicUrl;
+  return uploadMediaSingleShot(folder, blob, contentType);
+}
+
+export async function uploadChatMedia(
+  blob: Blob,
+  contentType: string,
+  options?: { onProgress?: (progress: MediaUploadProgress) => void },
+): Promise<string> {
+  if (blob.size > CHUNK_THRESHOLD_BYTES) {
+    return uploadMediaInChunks('chat', blob, contentType, options?.onProgress);
+  }
+  return uploadMediaSingleShot('chat', blob, contentType, options?.onProgress);
 }
 
 export async function fetchConnections(): Promise<{
@@ -147,10 +372,20 @@ export async function fetchConnections(): Promise<{
 }
 
 export async function sendConnectionRequest(recipientId: string, introMessage: string) {
-  return apiFetch<{ request: { id: string; status: string } }>('/connections/request', {
+  return apiFetch<{
+    request: { id: string; status: string };
+    conversationId?: string | null;
+    autoAccepted?: boolean;
+  }>('/connections/request', {
     method: 'POST',
     body: JSON.stringify({ recipientId, introMessage }),
   });
+}
+
+export async function notifyConversationMessageSent(conversationId: string): Promise<void> {
+  await apiFetch(`/connections/conversations/${encodeURIComponent(conversationId)}/activity`, {
+    method: 'POST',
+  }).catch(() => undefined);
 }
 
 export async function acceptConnectionRequest(requestId: string) {

@@ -8,15 +8,23 @@ export function getPool(): Pool | null {
     return null;
   }
   if (!pool) {
-    const isLocal =
-      env.DATABASE_URL.includes('localhost') || env.DATABASE_URL.includes('127.0.0.1');
-    pool = new Pool({
-      connectionString: env.DATABASE_URL,
-      ssl: isLocal ? false : { rejectUnauthorized: false },
-      max: 15,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 5000,
-    });
+    try {
+      const isLocal =
+        env.DATABASE_URL.includes('localhost') || env.DATABASE_URL.includes('127.0.0.1');
+      pool = new Pool({
+        connectionString: env.DATABASE_URL,
+        ssl: isLocal ? false : { rejectUnauthorized: false },
+        max: 15,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 5000,
+      });
+      pool.on('error', (err) => {
+        console.warn('[FindOne DB Pool Warning]', err.message);
+      });
+    } catch {
+      console.warn('DB not connected — in-memory mock active');
+      return null;
+    }
   }
   return pool;
 }

@@ -77,7 +77,7 @@ export function ProfilePage() {
       setAvatarUrl(publicUrl);
       setAvatarType('uploaded');
     } catch {
-      // Fallback to preview if S3 isn't configured in local dev
+      // Fallback to preview if cloud storage isn't configured in local dev
       setAvatarUrl(dataUrl);
       setAvatarType('uploaded');
     }

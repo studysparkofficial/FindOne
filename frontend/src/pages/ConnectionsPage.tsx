@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { Check, MessageCircle, UserCheck, Users, X } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { GeneratedAvatar } from '../components/GeneratedAvatar';
+import { useAuth } from '../context/AuthContext';
+import { useNotifications } from '../context/NotificationsContext';
 import {
   acceptConnectionRequest,
   declineConnectionRequest,
@@ -13,46 +15,68 @@ import type { ConnectionItem } from '../types';
 
 export function ConnectionsPage() {
   const navigate = useNavigate();
-  const [incoming, setIncoming] = useState<ConnectionItem[]>([]);
-  const [outgoing, setOutgoing] = useState<ConnectionItem[]>([]);
-  const [accepted, setAccepted] = useState<ConnectionItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { cachedConnections, setCachedConnections } = useAuth();
+  const { refreshConnectionsCount } = useNotifications();
+  const [incoming, setIncoming] = useState<ConnectionItem[]>(cachedConnections.incoming);
+  const [outgoing, setOutgoing] = useState<ConnectionItem[]>(cachedConnections.outgoing);
+  const [accepted, setAccepted] = useState<ConnectionItem[]>(cachedConnections.accepted);
+  const [loading, setLoading] = useState(
+    cachedConnections.accepted.length === 0 &&
+      cachedConnections.incoming.length === 0 &&
+      cachedConnections.outgoing.length === 0,
+  );
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
     try {
       const data = await fetchConnections();
       setIncoming(data.incoming);
       setOutgoing(data.outgoing);
       setAccepted(data.accepted);
+      setCachedConnections(data);
+      void refreshConnectionsCount();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load connections');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refreshConnectionsCount, setCachedConnections]);
 
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   const handleAccept = async (id: string) => {
-    const res = await acceptConnectionRequest(id);
-    await load();
-    if (res.conversationId) {
-      navigate(`/messages?c=${encodeURIComponent(res.conversationId)}`);
+    setError(null);
+    try {
+      const res = await acceptConnectionRequest(id);
+      await load();
+      if (res.conversationId) {
+        navigate(`/messages?c=${encodeURIComponent(res.conversationId)}`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not accept request');
     }
   };
 
   const handleDecline = async (id: string) => {
-    await declineConnectionRequest(id);
-    await load();
+    setError(null);
+    try {
+      await declineConnectionRequest(id);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not decline request');
+    }
   };
 
   const handleWithdraw = async (id: string) => {
-    await withdrawConnectionRequest(id);
-    await load();
+    setError(null);
+    try {
+      await withdrawConnectionRequest(id);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not withdraw request');
+    }
   };
 
   return (

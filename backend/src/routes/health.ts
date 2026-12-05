@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { env } from '../config/env.js';
 import { getPool } from '../db/pool.js';
 import { isFirebaseAdminConfigured } from '../services/firebaseAdmin.js';
+import { getGcsBucketName, isGoogleCloudStorageConfigured } from '../services/gcs.js';
 
 export const healthRouter = Router();
 
@@ -23,6 +24,22 @@ healthRouter.get('/', async (_req, res) => {
     environment: env.NODE_ENV,
     database: dbStatus,
     firebaseAuthConfigured: isFirebaseAdminConfigured(),
+    googleCloudStorageConfigured: isGoogleCloudStorageConfigured(),
+    storageBucket: getGcsBucketName() || null,
+    geminiConfigured: Boolean(
+      (env.GEMINI_API_KEY || process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, ''),
+    ),
+    openaiConfigured: Boolean(
+      (
+        env.OPENAI_API_KEY ||
+        process.env.OPENAI_API_KEY ||
+        env.CHATGPT_API_KEY ||
+        process.env.CHATGPT_API_KEY ||
+        ''
+      )
+        .trim()
+        .replace(/^["']|["']$/g, ''),
+    ),
     embeddingProvider: env.AI_EMBEDDING_PROVIDER,
     explanationProvider: env.AI_EXPLANATION_PROVIDER,
   });

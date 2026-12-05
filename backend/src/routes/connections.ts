@@ -10,8 +10,16 @@ import {
   updateConnectionRequestStatus,
 } from '../db/repository.js';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
+import {
+  attachAiPersonaToConversation,
+  isAiPersonaUid,
+  scheduleAiChatReply,
+} from '../services/ai/personaChat.js';
 import { createExplanationProvider } from '../services/ai/providers.js';
-import { createPrivateConversation } from '../services/firebaseAdmin.js';
+import {
+  createPrivateConversation,
+  postHumanMessageToConversation,
+} from '../services/firebaseAdmin.js';
 import { computeSharedInterests } from '../services/matching.js';
 import { sanitizeText } from '../utils/sanitize.js';
 
@@ -55,13 +63,67 @@ connectionsRouter.post('/request', async (req: AuthenticatedRequest, res) => {
   }
 
   try {
+    const cleanIntro = sanitizeText(parsed.data.introMessage, 500);
     const requestRecord = await createConnectionRequest({
       senderId: sender.id,
       recipientId: recipient.id,
-      introMessage: sanitizeText(parsed.data.introMessage, 500),
+      introMessage: cleanIntro,
     });
 
     const senderProfile = await getProfileByUserId(sender.id);
+
+    if (isAiPersonaUid(recipient.firebaseUid)) {
+      const conversationId = await createPrivateConversation({
+        participantUids: [sender.firebaseUid, recipient.firebaseUid],
+        participantProfiles: {
+          [sender.firebaseUid]: {
+            displayName: senderProfile?.displayName ?? 'FindOne Member',
+            avatarUrl: senderProfile?.avatarUrl ?? null,
+            avatarType: senderProfile?.avatarType ?? 'generated',
+          },
+          [recipient.firebaseUid]: {
+            displayName: recipientProfile.displayName,
+            avatarUrl: null,
+            avatarType: 'generated',
+          },
+        },
+      });
+
+      await attachAiPersonaToConversation({
+        conversationId,
+        aiUserId: recipient.id,
+        aiFirebaseUid: recipient.firebaseUid,
+      });
+
+      const updated = await updateConnectionRequestStatus({
+        id: requestRecord.id,
+        status: 'accepted',
+        conversationId,
+      });
+
+      if (cleanIntro) {
+        await postHumanMessageToConversation({
+          conversationId,
+          senderUid: sender.firebaseUid,
+          recipientUid: recipient.firebaseUid,
+          text: cleanIntro,
+        });
+        scheduleAiChatReply({
+          conversationId,
+          aiUid: recipient.firebaseUid,
+          humanUid: sender.firebaseUid,
+          humanDisplayName: senderProfile?.displayName ?? 'Friend',
+        });
+      }
+
+      res.status(201).json({
+        request: updated,
+        conversationId,
+        autoAccepted: true,
+      });
+      return;
+    }
+
     await createNotification({
       userId: recipient.id,
       type: 'connection_request_received',
@@ -233,4 +295,42 @@ connectionsRouter.post('/starters', async (req: AuthenticatedRequest, res) => {
   });
 
   res.json({ starters });
+});
+
+connectionsRouter.post('/conversations/:conversationId/activity', async (req: AuthenticatedRequest, res) => {
+  const userId = req.authUser!.id;
+  const conversationId = String(req.params.conversationId || '');
+  if (!conversationId) {
+    res.status(400).json({ error: 'Missing conversationId' });
+    return;
+  }
+
+  const [connections, myProfile] = await Promise.all([
+    listConnectionsForUser(userId),
+    getProfileByUserId(userId),
+  ]);
+
+  const matchConn = connections.find(
+    (c) => c.status === 'accepted' && c.conversationId === conversationId,
+  );
+  if (!matchConn) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+
+  if (isAiPersonaUid(matchConn.otherUser.firebaseUid)) {
+    await attachAiPersonaToConversation({
+      conversationId,
+      aiUserId: matchConn.otherUser.userId,
+      aiFirebaseUid: matchConn.otherUser.firebaseUid,
+    });
+    scheduleAiChatReply({
+      conversationId,
+      aiUid: matchConn.otherUser.firebaseUid,
+      humanUid: req.authUser!.firebaseUid,
+      humanDisplayName: myProfile?.displayName ?? 'Friend',
+    });
+  }
+
+  res.json({ ok: true });
 });

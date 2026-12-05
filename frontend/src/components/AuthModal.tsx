@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { AlertCircle, Mail, Sparkles, X } from 'lucide-react';
 import {
@@ -14,6 +14,47 @@ interface AuthModalProps {
   onSuccess: () => Promise<void> | void;
   headline?: string;
   subheadline?: string;
+  initialMode?: 'signup' | 'signin';
+}
+
+function formatFirebaseAuthError(err: unknown, fallback: string): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const message = err instanceof Error ? err.message : fallback;
+  const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+
+  if (code === 'auth/unauthorized-domain' || message.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `Google sign-in requires adding "${host}" to Firebase Console → Authentication → Settings → Authorized domains. You can also sign in with email and password below.`;
+  }
+  if (
+    code === 'auth/popup-blocked' ||
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request' ||
+    (inIframe && code === 'auth/internal-error')
+  ) {
+    return inIframe
+      ? 'Google sign-in popups are often blocked inside the preview iframe. Open the app in a new browser tab for Google sign-in, or use email and password below.'
+      : 'The sign-in popup was blocked or closed by the browser. Allow popups for this site or sign in with email and password below.';
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return 'This sign-in provider is not enabled in Firebase Console → Authentication → Sign-in method.';
+  }
+  if (code === 'auth/email-already-in-use') {
+    return 'An account with this email already exists. Switch to Sign In below.';
+  }
+  if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+    return 'Invalid email or password. Please check your credentials and try again.';
+  }
+  if (code === 'auth/weak-password') {
+    return 'Password should be at least 6 characters.';
+  }
+  if (code && !message.includes(code)) {
+    return `${message || fallback} (${code})`;
+  }
+  return message || fallback;
 }
 
 export function AuthModal({
@@ -22,13 +63,22 @@ export function AuthModal({
   onSuccess,
   headline = 'Your connection is waiting.',
   subheadline = 'Create your account to begin a meaningful conversation.',
+  initialMode = 'signup',
 }: AuthModalProps) {
-  const [mode, setMode] = useState<'signup' | 'signin'>('signup');
+  const [mode, setMode] = useState<'signup' | 'signin'>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [verificationSent, setVerificationSent] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setMode(initialMode);
+      setError(null);
+      setVerificationSent(false);
+    }
+  }, [isOpen, initialMode]);
 
   if (!isOpen) return null;
 
@@ -39,7 +89,7 @@ export function AuthModal({
       await signInWithGoogle();
       await onSuccess();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in failed');
+      setError(formatFirebaseAuthError(err, 'Google sign-in failed'));
     } finally {
       setLoading(false);
     }
@@ -58,7 +108,7 @@ export function AuthModal({
       }
       await onSuccess();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      setError(formatFirebaseAuthError(err, 'Authentication failed'));
     } finally {
       setLoading(false);
     }

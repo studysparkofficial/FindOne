@@ -107,11 +107,22 @@ export interface AppNotification {
   createdAt: string;
 }
 
+export type ChatMediaType = 'image' | 'video' | 'pdf';
+
 export interface ChatMessage {
   id: string;
   senderUid: string;
   text: string;
   imageUrl?: string | null;
+  mediaUrl?: string | null;
+  mediaType?: ChatMediaType | null;
+  mediaName?: string | null;
+  mediaMimeType?: string | null;
+  mediaSize?: number | null;
+  uploadStatus?: 'uploading' | 'failed';
+  uploadProgress?: number;
+  uploadChunkInfo?: string | null;
+  uploadError?: string | null;
   replyTo?: {
     id: string;
     text: string;
