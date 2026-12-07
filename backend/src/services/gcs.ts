@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import { createReadStream, createWriteStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
@@ -22,8 +22,14 @@ export const CHAT_MEDIA_MIME_TYPES = new Map<string, string>([
   ['image/webp', 'webp'],
   ['image/gif', 'gif'],
   ['video/mp4', 'mp4'],
+  ['video/x-m4v', 'mp4'],
   ['video/webm', 'webm'],
   ['video/quicktime', 'mov'],
+  ['audio/webm', 'webm'],
+  ['audio/ogg', 'ogg'],
+  ['audio/mp4', 'm4a'],
+  ['audio/mpeg', 'mp3'],
+  ['audio/wav', 'wav'],
   ['application/pdf', 'pdf'],
 ]);
 
@@ -77,6 +83,11 @@ export function getStorageClient(): Storage | null {
   }
   if (!storageClient) {
     const creds = getFirebaseServiceAccount();
+    const retryOptions = {
+      autoRetry: true,
+      maxRetries: 1,
+      totalTimeout: 8,
+    };
     storageClient = creds
       ? new Storage({
           projectId: creds.projectId,
@@ -84,8 +95,9 @@ export function getStorageClient(): Storage | null {
             client_email: creds.clientEmail,
             private_key: creds.privateKey,
           },
+          retryOptions,
         })
-      : new Storage();
+      : new Storage({ retryOptions });
   }
   return storageClient;
 }
@@ -123,7 +135,7 @@ export function validateMediaUpload(params: {
     throw new Error(
       params.folder === 'avatars'
         ? 'Unsupported image type. Allowed: JPEG, PNG, WebP.'
-        : 'Unsupported file type. Allowed: JPEG, PNG, WebP, GIF, MP4, WebM, MOV, PDF.',
+        : 'Unsupported file type. Allowed: JPEG, PNG, WebP, GIF, MP4, WebM, MOV, OGG, M4A, MP3, WAV, PDF.',
     );
   }
   if (params.contentLength <= 0 || params.contentLength > maxBytes) {
@@ -406,7 +418,7 @@ export async function completeChunkedUpload(params: {
 
   try {
     let assembledBytes = 0;
-    const writeStream = createWriteStream(assembledPath);
+    const outHandle = await fs.open(assembledPath, 'w');
 
     try {
       for (let i = 0; i < meta.totalChunks; i++) {
@@ -422,21 +434,14 @@ export async function completeChunkedUpload(params: {
           throw new Error('Assembled file exceeds 500 MB limit');
         }
 
-        await new Promise<void>((resolve, reject) => {
-          const rs = createReadStream(chunkPath);
-          rs.on('error', reject);
-          rs.on('end', resolve);
-          rs.pipe(writeStream, { end: false });
-        });
+        const rs = createReadStream(chunkPath);
+        for await (const chunk of rs) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          await outHandle.write(buf);
+        }
       }
-
-      await new Promise<void>((resolve, reject) => {
-        writeStream.on('error', reject);
-        writeStream.end(() => resolve());
-      });
-    } catch (err) {
-      writeStream.destroy();
-      throw err;
+    } finally {
+      await outHandle.close().catch(() => undefined);
     }
 
     if (assembledBytes !== meta.totalSize) {

@@ -3,11 +3,14 @@ import { z } from 'zod';
 import {
   createConnectionRequest,
   createNotification,
+  deleteConversationGoal,
   getConnectionRequestById,
+  getConversationGoal,
   getProfileByUserId,
   getUserById,
   listConnectionsForUser,
   updateConnectionRequestStatus,
+  upsertConversationGoal,
 } from '../db/repository.js';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 import {
@@ -16,10 +19,12 @@ import {
   scheduleAiChatReply,
   scheduleInitialProactiveOpener,
 } from '../services/ai/personaChat.js';
-import { createExplanationProvider } from '../services/ai/providers.js';
+import { createExplanationProvider, LocalExplanationProvider } from '../services/ai/providers.js';
 import {
   createPrivateConversation,
   postHumanMessageToConversation,
+  saveSharedGoalOnConversation,
+  toggleMessageReactionOnConversation,
 } from '../services/firebaseAdmin.js';
 import { computeSharedInterests } from '../services/matching.js';
 import { sanitizeText } from '../utils/sanitize.js';
@@ -28,13 +33,60 @@ export const connectionsRouter = Router();
 
 connectionsRouter.use(requireAuth);
 
+const localExplainer = new LocalExplanationProvider();
+
 connectionsRouter.get('/', async (req: AuthenticatedRequest, res) => {
   const userId = req.authUser!.id;
-  const all = await listConnectionsForUser(userId);
+  const [all, myProfile] = await Promise.all([
+    listConnectionsForUser(userId),
+    getProfileByUserId(userId).catch(() => null),
+  ]);
+
+  const enriched = await Promise.all(
+    all.map(async (conn) => {
+      const sharedInterests = myProfile
+        ? computeSharedInterests(myProfile.interests, conn.otherUser.interests)
+        : [];
+      const matchReason = myProfile
+        ? await localExplainer.explainMatch({
+            viewer: {
+              displayName: myProfile.displayName,
+              goalsText: myProfile.goalsText,
+              experienceText: myProfile.experienceText,
+              interests: myProfile.interests,
+              connectionPreferences: myProfile.connectionPreferences,
+              profilePrompts: myProfile.profilePrompts,
+            },
+            candidate: {
+              displayName: conn.otherUser.displayName,
+              goalsText: conn.otherUser.goalsText,
+              experienceText: conn.otherUser.experienceText,
+              interests: conn.otherUser.interests,
+              connectionPreferences: conn.otherUser.connectionPreferences,
+              profilePrompts: conn.otherUser.profilePrompts,
+            },
+            sharedInterests,
+          })
+        : '';
+
+      const sharedGoal =
+        conn.status === 'accepted' && conn.conversationId
+          ? await getConversationGoal(conn.conversationId).catch(() => null)
+          : null;
+
+      return {
+        ...conn,
+        sharedInterests,
+        matchReason,
+        sharedGoal,
+      };
+    }),
+  );
+
   res.json({
-    incoming: all.filter((c) => c.status === 'pending' && c.recipientId === userId),
-    outgoing: all.filter((c) => c.status === 'pending' && c.senderId === userId),
-    accepted: all.filter((c) => c.status === 'accepted'),
+    incoming: enriched.filter((c) => c.status === 'pending' && c.recipientId === userId),
+    outgoing: enriched.filter((c) => c.status === 'pending' && c.senderId === userId),
+    accepted: enriched.filter((c) => c.status === 'accepted'),
   });
 });
 
@@ -59,7 +111,7 @@ connectionsRouter.post('/request', async (req: AuthenticatedRequest, res) => {
 
   const recipientProfile = await getProfileByUserId(recipient.id);
   if (!recipientProfile || !recipientProfile.isDiscoverable || !recipientProfile.consentDiscoverable) {
-    res.status(403).json({ error: 'This user is not currently accepting discovery requests' });
+    res.status(409).json({ error: 'This user is not currently accepting discovery requests' });
     return;
   }
 
@@ -156,7 +208,7 @@ connectionsRouter.post('/:id/accept', async (req: AuthenticatedRequest, res) => 
     return;
   }
   if (existing.recipientId !== userId) {
-    res.status(403).json({ error: 'Only the recipient can accept this request' });
+    res.status(409).json({ error: 'Only the recipient can accept this request' });
     return;
   }
   if (existing.status !== 'pending') {
@@ -217,7 +269,7 @@ connectionsRouter.post('/:id/decline', async (req: AuthenticatedRequest, res) =>
     return;
   }
   if (existing.recipientId !== userId) {
-    res.status(403).json({ error: 'Only the recipient can decline this request' });
+    res.status(409).json({ error: 'Only the recipient can decline this request' });
     return;
   }
   if (existing.status !== 'pending') {
@@ -239,7 +291,7 @@ connectionsRouter.post('/:id/withdraw', async (req: AuthenticatedRequest, res) =
     return;
   }
   if (existing.senderId !== userId) {
-    res.status(403).json({ error: 'Only the sender can withdraw this request' });
+    res.status(409).json({ error: 'Only the sender can withdraw this request' });
     return;
   }
   if (existing.status !== 'pending') {
@@ -269,7 +321,7 @@ connectionsRouter.post('/starters', async (req: AuthenticatedRequest, res) => {
     (c) => c.status === 'accepted' && c.otherUser.userId === parsed.data.otherUserId,
   );
   if (!isConnected) {
-    res.status(403).json({ error: 'Conversation starters are only available for accepted connections' });
+    res.status(409).json({ error: 'Conversation starters are only available for accepted connections' });
     return;
   }
 
@@ -341,4 +393,225 @@ connectionsRouter.post('/conversations/:conversationId/activity', async (req: Au
   }
 
   res.json({ ok: true });
+});
+
+async function resolveAcceptedConversation(userId: string, conversationId: string) {
+  const connections = await listConnectionsForUser(userId);
+  return (
+    connections.find((c) => c.status === 'accepted' && c.conversationId === conversationId) ?? null
+  );
+}
+
+const reactionSchema = z.object({
+  emoji: z.enum(['❤️', '😂', '👍', '🔥']),
+});
+
+const safeMessageIdRegex = /^[a-zA-Z0-9_-]{1,128}$/;
+
+connectionsRouter.post(
+  '/conversations/:conversationId/messages/:messageId/react',
+  async (req: AuthenticatedRequest, res) => {
+    const conversationId = String(req.params.conversationId || '').trim();
+    const messageId = String(req.params.messageId || '').trim();
+    if (!conversationId || !safeMessageIdRegex.test(messageId)) {
+      res.status(400).json({ error: 'Invalid conversation or message ID' });
+      return;
+    }
+
+    const parsed = reactionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid emoji reaction' });
+      return;
+    }
+
+    const matchConn = await resolveAcceptedConversation(req.authUser!.id, conversationId);
+    if (!matchConn) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+
+    try {
+      const reactions = await toggleMessageReactionOnConversation({
+        conversationId,
+        messageId,
+        userUid: req.authUser!.firebaseUid,
+        emoji: parsed.data.emoji,
+      });
+      res.json({ reactions });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to update reaction',
+      });
+    }
+  },
+);
+
+const createGoalSchema = z.object({
+  title: z.string().min(2).max(160),
+  status: z.enum(['in_progress', 'on_track', 'completed']).optional().default('in_progress'),
+});
+
+const updateGoalSchema = z.object({
+  title: z.string().min(2).max(160).optional(),
+  status: z.enum(['in_progress', 'on_track', 'completed']).optional(),
+  checkin: z.boolean().optional(),
+  checkinNote: z.string().max(240).optional(),
+});
+
+connectionsRouter.get('/conversations/:conversationId/goal', async (req: AuthenticatedRequest, res) => {
+  const conversationId = String(req.params.conversationId || '').trim();
+  const matchConn = await resolveAcceptedConversation(req.authUser!.id, conversationId);
+  if (!matchConn) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const goal = await getConversationGoal(conversationId);
+  res.json({ goal });
+});
+
+connectionsRouter.post('/conversations/:conversationId/goal', async (req: AuthenticatedRequest, res) => {
+  const conversationId = String(req.params.conversationId || '').trim();
+  const parsed = createGoalSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid shared goal', details: parsed.error.flatten() });
+    return;
+  }
+
+  const [matchConn, myProfile] = await Promise.all([
+    resolveAcceptedConversation(req.authUser!.id, conversationId),
+    getProfileByUserId(req.authUser!.id).catch(() => null),
+  ]);
+  if (!matchConn) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+
+  const cleanTitle = sanitizeText(parsed.data.title, 160);
+  if (cleanTitle.length < 2) {
+    res.status(400).json({ error: 'Goal title is too short' });
+    return;
+  }
+
+  const goal = await upsertConversationGoal({
+    conversationId,
+    title: cleanTitle,
+    status: parsed.data.status,
+    createdByUid: req.authUser!.firebaseUid,
+    lastCheckinByUid: req.authUser!.firebaseUid,
+    lastCheckinAt: new Date().toISOString(),
+  });
+
+  await saveSharedGoalOnConversation(conversationId, goal);
+
+  if (isAiPersonaUid(matchConn.otherUser.firebaseUid)) {
+    await attachAiPersonaToConversation({
+      conversationId,
+      aiUserId: matchConn.otherUser.userId,
+      aiFirebaseUid: matchConn.otherUser.firebaseUid,
+    }).catch(() => undefined);
+    if (myProfile) {
+      // Keep persona aware if they chat shortly
+      await postHumanMessageToConversation({
+        conversationId,
+        senderUid: req.authUser!.firebaseUid,
+        recipientUid: matchConn.otherUser.firebaseUid,
+        text: `Set our weekly goal: ${cleanTitle}`,
+      }).catch(() => undefined);
+      await scheduleAiChatReply({
+        conversationId,
+        aiUid: matchConn.otherUser.firebaseUid,
+        humanUid: req.authUser!.firebaseUid,
+        humanDisplayName: myProfile.displayName,
+      }).catch(() => undefined);
+    }
+  }
+
+  res.status(201).json({ goal });
+});
+
+connectionsRouter.patch('/conversations/:conversationId/goal', async (req: AuthenticatedRequest, res) => {
+  const conversationId = String(req.params.conversationId || '').trim();
+  const parsed = updateGoalSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid goal update', details: parsed.error.flatten() });
+    return;
+  }
+
+  const [matchConn, existingGoal, myProfile] = await Promise.all([
+    resolveAcceptedConversation(req.authUser!.id, conversationId),
+    getConversationGoal(conversationId),
+    getProfileByUserId(req.authUser!.id).catch(() => null),
+  ]);
+
+  if (!matchConn) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  if (!existingGoal) {
+    res.status(404).json({ error: 'No shared goal set for this conversation yet' });
+    return;
+  }
+
+  const nextTitle = parsed.data.title ? sanitizeText(parsed.data.title, 160) : existingGoal.title;
+  const nextStatus = parsed.data.status ?? existingGoal.status;
+  const nowIso = new Date().toISOString();
+
+  const updated = await upsertConversationGoal({
+    conversationId,
+    title: nextTitle || existingGoal.title,
+    status: nextStatus,
+    createdByUid: existingGoal.createdByUid,
+    lastCheckinByUid: parsed.data.checkin ? req.authUser!.firebaseUid : existingGoal.lastCheckinByUid,
+    lastCheckinAt: parsed.data.checkin ? nowIso : existingGoal.lastCheckinAt,
+  });
+
+  await saveSharedGoalOnConversation(conversationId, updated);
+
+  if (parsed.data.checkin) {
+    const cleanNote = parsed.data.checkinNote ? sanitizeText(parsed.data.checkinNote, 240) : '';
+    const statusLabel =
+      nextStatus === 'completed'
+        ? 'Completed'
+        : nextStatus === 'on_track'
+          ? 'On track'
+          : 'In progress';
+    const messageText = cleanNote
+      ? `Goal check-in (${statusLabel}): ${cleanNote}`
+      : `Quick check-in on "${updated.title}" — ${statusLabel.toLowerCase()}`;
+
+    await postHumanMessageToConversation({
+      conversationId,
+      senderUid: req.authUser!.firebaseUid,
+      recipientUid: matchConn.otherUser.firebaseUid,
+      text: messageText,
+    }).catch(() => undefined);
+
+    if (isAiPersonaUid(matchConn.otherUser.firebaseUid)) {
+      await attachAiPersonaToConversation({
+        conversationId,
+        aiUserId: matchConn.otherUser.userId,
+        aiFirebaseUid: matchConn.otherUser.firebaseUid,
+      }).catch(() => undefined);
+      await scheduleAiChatReply({
+        conversationId,
+        aiUid: matchConn.otherUser.firebaseUid,
+        humanUid: req.authUser!.firebaseUid,
+        humanDisplayName: myProfile?.displayName ?? 'Friend',
+      }).catch(() => undefined);
+    }
+  }
+
+  res.json({ goal: updated });
+});
+
+connectionsRouter.delete('/conversations/:conversationId/goal', async (req: AuthenticatedRequest, res) => {
+  const conversationId = String(req.params.conversationId || '').trim();
+  const matchConn = await resolveAcceptedConversation(req.authUser!.id, conversationId);
+  if (!matchConn) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  await deleteConversationGoal(conversationId);
+  await saveSharedGoalOnConversation(conversationId, null);
+  res.json({ deleted: true });
 });

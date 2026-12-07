@@ -14,6 +14,7 @@ export interface MatchExplanationInput {
     experienceText?: string;
     interests: string[];
     connectionPreferences: string[];
+    profilePrompts?: Array<{ question: string; answer: string }>;
   };
   candidate: {
     displayName: string;
@@ -21,6 +22,7 @@ export interface MatchExplanationInput {
     experienceText?: string;
     interests: string[];
     connectionPreferences: string[];
+    profilePrompts?: Array<{ question: string; answer: string }>;
   };
   sharedInterests: string[];
 }
@@ -223,8 +225,18 @@ export class LocalExplanationProvider implements ExplanationProvider {
   }
 }
 
+function formatPromptFacts(prompts?: Array<{ question: string; answer: string }>): string {
+  if (!prompts || prompts.length === 0) return '';
+  return prompts
+    .slice(0, 2)
+    .map((p) => `${p.question}: "${p.answer}"`)
+    .join(' | ');
+}
+
 function buildStrictPrompt(input: MatchExplanationInput, mode: 'explain' | 'starters'): string {
   const shared = input.sharedInterests.length > 0 ? input.sharedInterests.join(', ') : 'None explicitly listed';
+  const viewerPromptsText = formatPromptFacts(input.viewer.profilePrompts);
+  const candidatePromptsText = formatPromptFacts(input.candidate.profilePrompts);
   const baseFacts = [
     `Person A goals: "${input.viewer.goalsText}"`,
     input.viewer.experienceText ? `Person A experience: "${input.viewer.experienceText}"` : '',
@@ -232,12 +244,14 @@ function buildStrictPrompt(input: MatchExplanationInput, mode: 'explain' | 'star
     input.viewer.connectionPreferences.length
       ? `Person A looking for: ${input.viewer.connectionPreferences.join(', ')}`
       : '',
+    viewerPromptsText ? `Person A prompts: ${viewerPromptsText}` : '',
     `Person B (${input.candidate.displayName}) goals: "${input.candidate.goalsText}"`,
     input.candidate.experienceText ? `Person B experience: "${input.candidate.experienceText}"` : '',
     input.candidate.interests.length ? `Person B interests: ${input.candidate.interests.join(', ')}` : '',
     input.candidate.connectionPreferences.length
       ? `Person B looking for: ${input.candidate.connectionPreferences.join(', ')}`
       : '',
+    candidatePromptsText ? `Person B prompts: ${candidatePromptsText}` : '',
     `Explicitly shared interests: ${shared}`,
   ]
     .filter(Boolean)

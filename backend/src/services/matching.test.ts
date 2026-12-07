@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { DiscoverableCandidate } from '../types/domain.js';
-import { LocalExplanationProvider, LocalSemanticEmbeddingProvider } from './ai/providers.js';
+import { sanitizeProfilePrompts } from '../utils/sanitize.js';
 import {
+  LocalExplanationProvider,
+  LocalSemanticEmbeddingProvider,
+} from './ai/providers.js';
+import {
+  buildProfileEmbeddingText,
   computeWeightedMatchScore,
   cosineSimilarity,
   isAgeCompatible,
@@ -13,7 +18,10 @@ function makeCandidate(overrides: Partial<DiscoverableCandidate> = {}): Discover
   return {
     userId: 'cand-1',
     firebaseUid: 'fb-cand-1',
+    age: 24,
     ageGroup: 'adult_18_plus',
+    gender: 'female',
+    roleStatus: 'student',
     displayName: 'Elena',
     avatarUrl: null,
     avatarType: 'generated',
@@ -24,6 +32,10 @@ function makeCandidate(overrides: Partial<DiscoverableCandidate> = {}): Discover
     commitmentLevel: 'deep',
     availability: 'evenings',
     preferredLanguage: 'en',
+    profilePrompts: [
+      { question: 'Currently obsessed with...', answer: 'Voice-first productivity apps' },
+    ],
+    activeToday: true,
     showOnlineStatus: true,
     embedding: null,
     ...overrides,
@@ -70,7 +82,7 @@ describe('AI Matching Engine', () => {
     expect(isAgeCompatible('adult_18_plus', 'adult_18_plus')).toBe(true);
   });
 
-  it('excludes self, blocked/skipped users, and incompatible age groups, and grounds explanations', async () => {
+  it('excludes self, blocked/skipped users, and incompatible age groups, and propagates metadata', async () => {
     const embedder = new LocalSemanticEmbeddingProvider();
     const explainer = new LocalExplanationProvider();
 
@@ -83,6 +95,10 @@ describe('AI Matching Engine', () => {
         displayName: 'Maya',
         goalsText: 'Become an AI engineer and build an ethical startup.',
         interests: ['Artificial Intelligence', 'Startups'],
+        commitmentLevel: 'steady',
+        availability: 'weekends',
+        activeToday: true,
+        profilePrompts: [{ question: 'Ask me about...', answer: 'Edge inference' }],
       }),
     ];
 
@@ -105,14 +121,23 @@ describe('AI Matching Engine', () => {
     expect(results[0].userId).toBe('best-id');
     expect(results[0].sharedInterests).toEqual(['Artificial Intelligence', 'Startups']);
     expect(results[0].whyConnect).toContain('Artificial Intelligence');
+    expect(results[0].activeToday).toBe(true);
+    expect(results[0].commitmentLevel).toBe('steady');
+    expect(results[0].availability).toBe('weekends');
+    expect(results[0].profilePrompts).toEqual([
+      { question: 'Ask me about...', answer: 'Edge inference' },
+    ]);
   });
 
-  it('shows 2-3 real users before interleaving an AI user, with safe mutual fallbacks', async () => {
+  it('prioritizes real users (3/5) and mixes 2/5 AI users across a 5-card cycle with safe fallbacks', async () => {
     const realMatch = {
       userId: 'real-1',
       displayName: 'Real User',
       avatarUrl: null,
       avatarType: 'generated' as const,
+      age: 23,
+      gender: 'female' as const,
+      roleStatus: 'student' as const,
       goalsText: 'Build something real',
       experienceText: '',
       sharedInterests: [],
@@ -123,44 +148,73 @@ describe('AI Matching Engine', () => {
     const aiMatch = {
       ...realMatch,
       userId: 'ai-1',
-      displayName: 'Ananya Sharma',
+      displayName: 'Aarav Mehta',
+      gender: 'male' as const,
       whyConnect: 'AI match',
     };
 
-    // Real turns (0, 1 < threshold 2) -> real user
-    const first = await selectNextMatchWithPacing({
-      pacing: { realShownSinceAi: 0, nextAiAfter: 2 },
-      allowAi: true,
-      findRealMatch: async () => realMatch,
-      findAiMatch: async () => aiMatch,
-    });
-    expect(first.kind).toBe('real');
+    const kinds: Array<'real' | 'ai' | null> = [];
+    for (let i = 0; i < 5; i++) {
+      const res = await selectNextMatchWithPacing({
+        pacing: { realShownSinceAi: 0, nextAiAfter: 2, totalRealShown: i, totalAiShown: 0 },
+        allowAi: true,
+        findRealMatch: async () => realMatch,
+        findAiMatch: async () => aiMatch,
+      });
+      kinds.push(res.kind);
+    }
+    // Slots 0, 1, 3 = real (3/5), Slots 2, 4 = ai (2/5)
+    expect(kinds).toEqual(['real', 'real', 'ai', 'real', 'ai']);
 
-    // Real streak hits threshold (2 >= 2) -> AI user
-    const aiTurn = await selectNextMatchWithPacing({
-      pacing: { realShownSinceAi: 2, nextAiAfter: 2 },
-      allowAi: true,
-      findRealMatch: async () => realMatch,
-      findAiMatch: async () => aiMatch,
-    });
-    expect(aiTurn.kind).toBe('ai');
-
-    // AI turn when AI unavailable -> falls back to real user
+    // On an AI slot when AI is unavailable, falls back to real user
     const aiUnavailableFallback = await selectNextMatchWithPacing({
-      pacing: { realShownSinceAi: 2, nextAiAfter: 2 },
+      pacing: { realShownSinceAi: 2, nextAiAfter: 2, totalRealShown: 2, totalAiShown: 0 },
       allowAi: true,
       findRealMatch: async () => realMatch,
       findAiMatch: async () => null,
     });
     expect(aiUnavailableFallback.kind).toBe('real');
 
-    // Minor account (allowAi: false) -> never shows AI even if threshold passed or no real left
+    // On a real slot when no unskipped real users remain, falls back to AI for adults
+    const realExhaustedFallback = await selectNextMatchWithPacing({
+      pacing: { realShownSinceAi: 0, nextAiAfter: 2, totalRealShown: 0, totalAiShown: 0 },
+      allowAi: true,
+      findRealMatch: async () => null,
+      findAiMatch: async () => aiMatch,
+    });
+    expect(realExhaustedFallback.kind).toBe('ai');
+
+    // Minor account (allowAi: false) -> never shows AI on any slot
     const minorSafe = await selectNextMatchWithPacing({
-      pacing: { realShownSinceAi: 3, nextAiAfter: 2 },
+      pacing: { realShownSinceAi: 2, nextAiAfter: 2, totalRealShown: 2, totalAiShown: 0 },
       allowAi: false,
       findRealMatch: async () => null,
       findAiMatch: async () => aiMatch,
     });
     expect(minorSafe).toEqual({ match: null, kind: null });
+  });
+
+  it('sanitizes profile prompts and includes them in embedding text', () => {
+    const cleaned = sanitizeProfilePrompts([
+      { question: 'Currently obsessed with...', answer: '  Systems design \u0007 ' },
+      { question: 'currently obsessed with...', answer: 'Duplicate question' },
+      { question: 'Empty answer', answer: '   ' },
+      { question: 'Ask me about...', answer: 'React performance' },
+      { question: 'Extra 3', answer: 'Chess' },
+      { question: 'Extra 4 (capped)', answer: 'Ignored' },
+    ]);
+
+    expect(cleaned).toEqual([
+      { question: 'Currently obsessed with...', answer: 'Systems design' },
+      { question: 'Ask me about...', answer: 'React performance' },
+      { question: 'Extra 3', answer: 'Chess' },
+    ]);
+
+    const embeddingInput = buildProfileEmbeddingText({
+      goalsText: 'Launch a developer tool',
+      interests: ['TypeScript'],
+      profilePrompts: cleaned,
+    });
+    expect(embeddingInput).toContain('Currently obsessed with...: Systems design');
   });
 });

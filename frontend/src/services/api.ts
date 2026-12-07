@@ -1,10 +1,24 @@
 import type {
+  AgeGroup,
   AppNotification,
+  BillingPlanId,
+  BlockedUserItem,
   ConnectionItem,
+  DetectedLocation,
+  DiscoverFilters,
+  EntitlementInfo,
+  Gender,
+  LocationVisibility,
   MatchProfile,
   OnboardingDraft,
+  PlusPlanInfo,
+  ProfilePrompt,
+  QuickReactionEmoji,
+  RoleStatus,
+  SharedWeeklyGoal,
   UserProfile,
-} from '../types/index.js';
+  WeeklyGoalStatus,
+} from '../types';
 import { auth } from './firebase';
 
 function resolveApiBase(): string {
@@ -44,13 +58,13 @@ function getOrCreateClientId(): string {
   }
 }
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
+async function getAuthHeaders(forceRefresh = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'x-findone-client-id': getOrCreateClientId(),
   };
   if (auth?.currentUser) {
-    const token = await auth.currentUser.getIdToken();
+    const token = await auth.currentUser.getIdToken(forceRefresh);
     headers.Authorization = `Bearer ${token}`;
   }
   return headers;
@@ -75,15 +89,66 @@ async function parseJsonSafe<T>(res: Response): Promise<T> {
 
 async function fetchWithHtmlRetry(
   url: string,
-  initFactory: () => Promise<RequestInit>,
+  initFactory: (forceRefresh?: boolean) => Promise<RequestInit>,
 ): Promise<Response> {
-  const res = await fetch(url, await initFactory());
+  const firstInit = await initFactory(false);
+  const method = (firstInit.method || 'GET').toUpperCase();
+  let res = await fetch(url, {
+    credentials: firstInit.credentials ?? 'same-origin',
+    ...firstInit,
+  });
+
+  if (res.status === 401 && auth?.currentUser) {
+    const refreshedInit = await initFactory(true);
+    res = await fetch(url, {
+      credentials: refreshedInit.credentials ?? 'same-origin',
+      ...refreshedInit,
+    });
+  }
+
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  if (contentType.includes('text/html')) {
+  const isWarmupGateway = res.status === 502 || res.status === 503 || res.status === 504;
+  const isIdempotentHtml =
+    contentType.includes('text/html') &&
+    res.status !== 403 &&
+    (method === 'GET' || method === 'HEAD');
+
+  if (isWarmupGateway || isIdempotentHtml) {
     await new Promise((r) => setTimeout(r, 500));
-    return fetch(url, await initFactory());
+    const retryInit = await initFactory(false);
+    return fetch(url, {
+      credentials: retryInit.credentials ?? 'same-origin',
+      ...retryInit,
+    });
   }
   return res;
+}
+
+export class ApiRequestError extends Error {
+  status: number;
+  code?: string;
+  upgradeRequired?: boolean;
+  teaserCount?: number;
+  entitlement?: EntitlementInfo;
+
+  constructor(
+    message: string,
+    status: number,
+    meta?: {
+      code?: string;
+      upgradeRequired?: boolean;
+      teaserCount?: number;
+      entitlement?: EntitlementInfo;
+    },
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = meta?.code;
+    this.upgradeRequired = meta?.upgradeRequired;
+    this.teaserCount = meta?.teaserCount;
+    this.entitlement = meta?.entitlement;
+  }
 }
 
 async function apiFetch<T>(
@@ -98,8 +163,8 @@ async function apiFetch<T>(
       : null;
 
   try {
-    const res = await fetchWithHtmlRetry(`${API_BASE}${path}`, async () => {
-      const headers = await getAuthHeaders();
+    const res = await fetchWithHtmlRetry(`${API_BASE}${path}`, async (forceRefresh = false) => {
+      const headers = await getAuthHeaders(forceRefresh);
       return {
         ...fetchInit,
         signal: fetchInit.signal ?? controller.signal,
@@ -112,13 +177,51 @@ async function apiFetch<T>(
 
     if (!res.ok) {
       let message = `Request failed (${res.status})`;
-      try {
-        const body = await parseJsonSafe<{ error?: string }>(res);
-        if (body.error) message = body.error;
-      } catch {
-        // Ignore non-JSON error body
+      let meta: {
+        code?: string;
+        upgradeRequired?: boolean;
+        teaserCount?: number;
+        entitlement?: EntitlementInfo;
+      } = {};
+      const rawText = await res.text().catch(() => '');
+      if (rawText) {
+        if (/^\s*</.test(rawText)) {
+          if (res.status === 403) {
+            message =
+              'Access was blocked or your preview session expired (403). Please refresh the page and try again.';
+            meta.code = 'PROXY_FORBIDDEN';
+          } else if (res.status >= 500) {
+            message =
+              'Server is restarting or temporarily unavailable. Please try again in a moment.';
+            meta.code = 'PROXY_HTML';
+          } else {
+            message = `Unexpected HTML response (HTTP ${res.status}). Please refresh and try again.`;
+          }
+        } else {
+          try {
+            const body = JSON.parse(rawText) as {
+              error?: string;
+              message?: string;
+              code?: string;
+              upgradeRequired?: boolean;
+              teaserCount?: number;
+              entitlement?: EntitlementInfo;
+            };
+            if (body.error || body.message) {
+              message = body.error || body.message || message;
+            }
+            meta = {
+              code: body.code,
+              upgradeRequired: body.upgradeRequired,
+              teaserCount: body.teaserCount,
+              entitlement: body.entitlement,
+            };
+          } catch {
+            // Leave status fallback if response body is non-JSON plain text
+          }
+        }
       }
-      throw new Error(message);
+      throw new ApiRequestError(message, res.status, meta);
     }
     return parseJsonSafe<T>(res);
   } catch (err) {
@@ -133,14 +236,50 @@ async function apiFetch<T>(
   }
 }
 
+export interface DiscoverMatchResponse {
+  match: MatchProfile | null;
+  hasMore: boolean;
+  matchSource?: 'real' | 'ai' | null;
+  availableRealCount?: number;
+  skippedRealCount?: number;
+  canTryAi?: boolean;
+  entitlement?: EntitlementInfo;
+  code?: string;
+  upgradeRequired?: boolean;
+  teaserCount?: number;
+  error?: string;
+}
+
 export async function discoverMatch(params: {
   draft?: OnboardingDraft;
   excludeUserIds?: string[];
-}): Promise<{ match: MatchProfile | null; hasMore: boolean }> {
+  filters?: DiscoverFilters;
+  includeAi?: boolean;
+}): Promise<DiscoverMatchResponse> {
+  const cleanFilters: DiscoverFilters | undefined = params.filters
+    ? {
+        ...(params.filters.gender ? { gender: params.filters.gender } : {}),
+        ...(params.filters.roleStatus ? { roleStatus: params.filters.roleStatus } : {}),
+        ...(params.filters.commitmentLevel ? { commitmentLevel: params.filters.commitmentLevel } : {}),
+        ...(params.filters.availability ? { availability: params.filters.availability } : {}),
+        ...(params.filters.lookingFor?.trim()
+          ? { lookingFor: params.filters.lookingFor.trim() }
+          : {}),
+        ...(params.filters.interest?.trim() ? { interest: params.filters.interest.trim() } : {}),
+        ...(params.filters.country?.trim() ? { country: params.filters.country.trim() } : {}),
+        ...(params.filters.state?.trim() ? { state: params.filters.state.trim() } : {}),
+      }
+    : undefined;
+  const hasFilters = Boolean(cleanFilters && Object.keys(cleanFilters).length > 0);
+  const trimmedDraftGoals = params.draft?.goalsText?.trim() ?? '';
+
   const payload = params.draft
     ? {
         displayName: params.draft.displayName || undefined,
-        goalsText: params.draft.goalsText,
+        ...(typeof params.draft.age === 'number' ? { age: params.draft.age } : {}),
+        ...(params.draft.gender ? { gender: params.draft.gender } : {}),
+        ...(params.draft.roleStatus ? { roleStatus: params.draft.roleStatus } : {}),
+        ...(trimmedDraftGoals.length >= 10 ? { goalsText: trimmedDraftGoals } : {}),
         experienceText: params.draft.experienceText,
         interests: params.draft.interests,
         connectionPreferences: params.draft.connectionPreferences,
@@ -148,9 +287,13 @@ export async function discoverMatch(params: {
         availability: params.draft.availability,
         ageGroup: params.draft.ageGroup,
         excludeUserIds: params.excludeUserIds ?? [],
+        ...(params.includeAi ? { includeAi: true } : {}),
+        ...(hasFilters ? { filters: cleanFilters } : {}),
       }
     : {
         excludeUserIds: params.excludeUserIds ?? [],
+        ...(params.includeAi ? { includeAi: true } : {}),
+        ...(hasFilters ? { filters: cleanFilters } : {}),
       };
 
   return apiFetch('/match/discover', {
@@ -166,17 +309,89 @@ export async function skipMatch(targetUserId: string): Promise<void> {
   });
 }
 
+export async function resetSkippedMatches(): Promise<void> {
+  await apiFetch('/match/reset-skipped', {
+    method: 'POST',
+  });
+}
+
+export async function detectMyLocation(): Promise<DetectedLocation> {
+  return apiFetch('/location/detect');
+}
+
+export async function fetchBillingStatus(): Promise<{
+  plans: PlusPlanInfo[];
+  razorpayConfigured: boolean;
+  razorpayKeyId: string | null;
+  entitlement: EntitlementInfo;
+}> {
+  return apiFetch('/billing/status');
+}
+
+export async function createBillingOrder(planId: BillingPlanId): Promise<{
+  configured: boolean;
+  orderId: string;
+  amount: number;
+  currency: string;
+  keyId: string;
+  plan: PlusPlanInfo;
+  prefill: { email: string };
+}> {
+  return apiFetch('/billing/create-order', {
+    method: 'POST',
+    body: JSON.stringify({ planId }),
+  });
+}
+
+export async function verifyBillingPayment(payload: {
+  planId: BillingPlanId;
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+}): Promise<{ verified: boolean; entitlement: EntitlementInfo }> {
+  return apiFetch('/billing/verify', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function fetchMyProfile(): Promise<{
-  user: { id: string; firebaseUid: string; email: string | null; emailVerified: boolean; ageGroup: string };
+  user: {
+    id: string;
+    firebaseUid: string;
+    email: string | null;
+    emailVerified: boolean;
+    age: number | null;
+    ageGroup: AgeGroup;
+    gender: Gender;
+  };
   profile: UserProfile | null;
+  entitlement?: EntitlementInfo;
 }> {
   return apiFetch('/profile/me');
+}
+
+export async function saveRegistrationDetails(input: {
+  age?: number | null;
+  gender?: Gender;
+}): Promise<void> {
+  await apiFetch('/profile/registration-details', {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
 }
 
 export async function saveMyProfile(input: {
   displayName: string;
   avatarUrl: string | null;
   avatarType: 'uploaded' | 'generated';
+  age?: number | null;
+  gender?: Gender;
+  roleStatus?: RoleStatus;
+  country?: string;
+  state?: string;
+  city?: string;
+  locationVisibility?: LocationVisibility;
   goalsText: string;
   experienceText: string;
   interests: string[];
@@ -184,11 +399,12 @@ export async function saveMyProfile(input: {
   commitmentLevel: string;
   availability: string;
   preferredLanguage?: string;
+  profilePrompts?: ProfilePrompt[];
   isDiscoverable: boolean;
   consentDiscoverable: boolean;
   consentAiMatching: boolean;
   showOnlineStatus: boolean;
-}): Promise<{ profile: UserProfile }> {
+}): Promise<{ profile: UserProfile; entitlement?: EntitlementInfo }> {
   return apiFetch('/profile/me', {
     method: 'PUT',
     body: JSON.stringify(input),
@@ -229,32 +445,109 @@ function resolveReturnedMediaUrl(publicUrl: string): string {
   return publicUrl;
 }
 
+function sendUploadWithProgress(
+  url: string,
+  method: 'POST' | 'PUT',
+  headers: Record<string, string>,
+  body: Blob,
+  timeoutMs: number,
+  onByteProgress?: (loadedBytes: number) => void,
+): Promise<{ status: number; responseText: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    xhr.withCredentials = true;
+    xhr.timeout = timeoutMs;
+
+    for (const [k, v] of Object.entries(headers)) {
+      xhr.setRequestHeader(k, v);
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onByteProgress) {
+        onByteProgress(ev.loaded);
+      }
+    };
+
+    xhr.onload = () => {
+      resolve({ status: xhr.status, responseText: xhr.responseText || '' });
+    };
+    xhr.onerror = () => reject(new Error('Network error during media upload.'));
+    xhr.ontimeout = () => reject(new Error('Media upload timed out. Please try again.'));
+    xhr.onabort = () => reject(new Error('Media upload was cancelled.'));
+
+    xhr.send(body);
+  });
+}
+
+function parseUploadResponse<T>(status: number, responseText: string, fallbackError: string): T {
+  const isSuccess = status >= 200 && status < 300;
+  if (/^\s*</.test(responseText)) {
+    if (status === 403) {
+      throw new Error(
+        'Access was blocked or your preview session expired (403). Please refresh the page and try again.',
+      );
+    }
+    throw new Error(
+      `API returned an HTML page instead of JSON (HTTP ${status}). Please refresh the page and try again.`,
+    );
+  }
+  let parsed: unknown = {};
+  if (responseText.trim()) {
+    try {
+      parsed = JSON.parse(responseText);
+    } catch {
+      if (!isSuccess) {
+        throw new Error(`${fallbackError} (${status})`);
+      }
+      throw new Error(`Invalid JSON response from server (HTTP ${status}).`);
+    }
+  }
+  if (!isSuccess) {
+    const errMsg =
+      parsed && typeof parsed === 'object' && 'error' in parsed && typeof parsed.error === 'string'
+        ? parsed.error
+        : `${fallbackError} (${status})`;
+    throw new Error(errMsg);
+  }
+  return parsed as T;
+}
+
 async function uploadMediaSingleShot(
   folder: 'avatars' | 'chat',
   blob: Blob,
   contentType: string,
   onProgress?: (progress: MediaUploadProgress) => void,
 ): Promise<string> {
-  const res = await fetchWithHtmlRetry(`${API_BASE}/media/upload?folder=${folder}`, async () => {
-    const headers = await getAuthHeaders();
+  const url = `${API_BASE}/media/upload?folder=${folder}`;
+  const runOnce = async (forceRefresh = false) => {
+    const headers = await getAuthHeaders(forceRefresh);
     headers['Content-Type'] = contentType;
-    return {
-      method: 'POST',
-      headers,
-      body: blob,
-    };
-  });
+    return sendUploadWithProgress(url, 'POST', headers, blob, 120_000, (loaded) => {
+      const clampedLoaded = Math.min(blob.size, loaded);
+      onProgress?.({
+        percent: Math.min(99, Math.round((clampedLoaded / Math.max(1, blob.size)) * 100)),
+        uploadedBytes: clampedLoaded,
+        totalBytes: blob.size,
+        chunkIndex: 1,
+        totalChunks: 1,
+      });
+    });
+  };
 
-  if (!res.ok) {
-    let message = `Media upload failed (${res.status})`;
-    try {
-      const body = await parseJsonSafe<{ error?: string }>(res);
-      if (body.error) message = body.error;
-    } catch {
-      // Ignore parse error
-    }
-    throw new Error(message);
+  let res = await runOnce(false);
+  if (res.status === 401 && auth?.currentUser) {
+    res = await runOnce(true);
+  } else if ((res.status === 502 || res.status === 503 || res.status === 504) && /^\s*</.test(res.responseText)) {
+    await new Promise((r) => setTimeout(r, 500));
+    res = await runOnce(false);
   }
+
+  const data = parseUploadResponse<{ publicUrl: string }>(
+    res.status,
+    res.responseText,
+    'Media upload failed',
+  );
 
   onProgress?.({
     percent: 100,
@@ -264,7 +557,6 @@ async function uploadMediaSingleShot(
     totalChunks: 1,
   });
 
-  const data = await parseJsonSafe<{ publicUrl: string }>(res);
   return resolveReturnedMediaUrl(data.publicUrl);
 }
 
@@ -301,23 +593,30 @@ async function uploadMediaInChunks(
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          const headers = await getAuthHeaders();
+          const headers = await getAuthHeaders(attempt > 0);
           headers['Content-Type'] = 'application/octet-stream';
-          const res = await fetch(`${API_BASE}/media/chunks/${session.uploadId}/${chunkIndex}`, {
-            method: 'PUT',
+          const res = await sendUploadWithProgress(
+            `${API_BASE}/media/chunks/${session.uploadId}/${chunkIndex}`,
+            'PUT',
             headers,
-            body: chunkSlice,
-          });
-          if (!res.ok) {
-            let msg = `Chunk ${chunkIndex + 1}/${totalChunks} failed (${res.status})`;
-            try {
-              const errBody = await parseJsonSafe<{ error?: string }>(res);
-              if (errBody.error) msg = errBody.error;
-            } catch {
-              // Ignore parse error
-            }
-            throw new Error(msg);
-          }
+            chunkSlice,
+            120_000,
+            (chunkLoaded) => {
+              const currentTotal = Math.min(totalSize, start + Math.min(chunkSlice.size, chunkLoaded));
+              onProgress?.({
+                percent: Math.min(99, Math.round((currentTotal / totalSize) * 100)),
+                uploadedBytes: currentTotal,
+                totalBytes: totalSize,
+                chunkIndex: chunkIndex + 1,
+                totalChunks,
+              });
+            },
+          );
+          parseUploadResponse(
+            res.status,
+            res.responseText,
+            `Upload failed`,
+          );
           lastErr = null;
           break;
         } catch (err) {
@@ -344,7 +643,7 @@ async function uploadMediaInChunks(
 
     const completed = await apiFetch<{ publicUrl: string }>(
       `/media/chunks/${session.uploadId}/complete`,
-      { method: 'POST' },
+      { method: 'POST', timeoutMs: 300_000 },
     );
 
     onProgress?.({
@@ -433,10 +732,21 @@ export async function fetchConversationStarters(otherUserId: string): Promise<st
   return res.starters;
 }
 
+export async function fetchBlockedUsers(): Promise<BlockedUserItem[]> {
+  const res = await apiFetch<{ blockedUsers: BlockedUserItem[] }>('/safety/blocked');
+  return res.blockedUsers;
+}
+
 export async function blockUserAccount(targetUserId: string): Promise<void> {
   await apiFetch('/safety/block', {
     method: 'POST',
     body: JSON.stringify({ targetUserId }),
+  });
+}
+
+export async function unblockUserAccount(userId: string): Promise<void> {
+  await apiFetch(`/safety/block/${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
   });
 }
 
@@ -457,5 +767,71 @@ export async function fetchNotifications(): Promise<AppNotification[]> {
 }
 
 export async function markNotificationRead(id: string): Promise<void> {
-  await apiFetch(`/safety/notifications/${id}/read`, { method: 'POST' });
+  await apiFetch(`/safety/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' });
+}
+
+export async function markAllNotificationsRead(): Promise<void> {
+  await apiFetch('/safety/notifications/read-all', { method: 'POST' });
+}
+
+export async function toggleMessageReaction(
+  conversationId: string,
+  messageId: string,
+  emoji: QuickReactionEmoji,
+): Promise<Record<string, string[]>> {
+  const res = await apiFetch<{ reactions: Record<string, string[]> }>(
+    `/connections/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/react`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ emoji }),
+    },
+  );
+  return res.reactions;
+}
+
+export async function fetchConversationGoal(conversationId: string): Promise<SharedWeeklyGoal | null> {
+  const res = await apiFetch<{ goal: SharedWeeklyGoal | null }>(
+    `/connections/conversations/${encodeURIComponent(conversationId)}/goal`,
+  );
+  return res.goal;
+}
+
+export async function saveConversationGoal(
+  conversationId: string,
+  title: string,
+  status: WeeklyGoalStatus = 'in_progress',
+): Promise<SharedWeeklyGoal> {
+  const res = await apiFetch<{ goal: SharedWeeklyGoal }>(
+    `/connections/conversations/${encodeURIComponent(conversationId)}/goal`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ title, status }),
+    },
+  );
+  return res.goal;
+}
+
+export async function updateConversationGoalStatus(
+  conversationId: string,
+  patch: {
+    title?: string;
+    status?: WeeklyGoalStatus;
+    checkin?: boolean;
+    checkinNote?: string;
+  },
+): Promise<SharedWeeklyGoal> {
+  const res = await apiFetch<{ goal: SharedWeeklyGoal }>(
+    `/connections/conversations/${encodeURIComponent(conversationId)}/goal`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
+  );
+  return res.goal;
+}
+
+export async function clearConversationGoal(conversationId: string): Promise<void> {
+  await apiFetch(`/connections/conversations/${encodeURIComponent(conversationId)}/goal`, {
+    method: 'DELETE',
+  });
 }

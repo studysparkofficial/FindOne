@@ -1,12 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { AlertCircle, Mail, Sparkles, X } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { saveRegistrationDetails } from '../services/api';
 import {
   isFirebaseConfigured,
   signInWithEmail,
   signInWithGoogle,
   signUpWithEmail,
 } from '../services/firebase';
+import type { Gender } from '../types';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -65,9 +68,12 @@ export function AuthModal({
   subheadline = 'Create your account to begin a meaningful conversation.',
   initialMode = 'signup',
 }: AuthModalProps) {
+  const { onboardingDraft, setOnboardingDraft, refreshProfile } = useAuth();
   const [mode, setMode] = useState<'signup' | 'signin'>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [ageInput, setAgeInput] = useState('');
+  const [gender, setGender] = useState<Gender>('unspecified');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [verificationSent, setVerificationSent] = useState(false);
@@ -77,16 +83,70 @@ export function AuthModal({
       setMode(initialMode);
       setError(null);
       setVerificationSent(false);
+      setAgeInput(
+        typeof onboardingDraft.age === 'number' && onboardingDraft.age >= 13
+          ? String(onboardingDraft.age)
+          : '',
+      );
+      setGender(
+        onboardingDraft.gender && onboardingDraft.gender !== 'unspecified'
+          ? onboardingDraft.gender
+          : 'unspecified',
+      );
     }
-  }, [isOpen, initialMode]);
+  }, [isOpen, initialMode, onboardingDraft.age, onboardingDraft.gender]);
 
   if (!isOpen) return null;
 
+  const parseAgeOrError = (requireFields: boolean): { age: number | null; valid: boolean } => {
+    const trimmed = ageInput.trim();
+    if (!trimmed) {
+      if (requireFields) {
+        setError('Please enter your age (13 or older) to create an account.');
+        return { age: null, valid: false };
+      }
+      return { age: null, valid: true };
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(parsed) || parsed < 13 || parsed > 120) {
+      setError('Please enter a valid age between 13 and 120.');
+      return { age: null, valid: false };
+    }
+    if (requireFields && gender === 'unspecified') {
+      setError('Please select a gender option to finish creating your account.');
+      return { age: null, valid: false };
+    }
+    return { age: parsed, valid: true };
+  };
+
+  const syncRegistrationDemographics = async (age: number | null, chosenGender: Gender) => {
+    if (age !== null || chosenGender !== 'unspecified') {
+      setOnboardingDraft((prev) => ({
+        ...prev,
+        ...(age !== null
+          ? {
+              age,
+              ageGroup: age < 18 ? 'minor_13_17' : 'adult_18_plus',
+            }
+          : {}),
+        ...(chosenGender !== 'unspecified' ? { gender: chosenGender } : {}),
+      }));
+      await saveRegistrationDetails({
+        ...(age !== null ? { age } : {}),
+        ...(chosenGender !== 'unspecified' ? { gender: chosenGender } : {}),
+      }).catch(() => undefined);
+      await refreshProfile().catch(() => undefined);
+    }
+  };
+
   const handleGoogle = async () => {
     setError(null);
+    const parsed = parseAgeOrError(false);
+    if (!parsed.valid) return;
     setLoading(true);
     try {
       await signInWithGoogle();
+      await syncRegistrationDemographics(parsed.age, gender);
       await onSuccess();
     } catch (err) {
       setError(formatFirebaseAuthError(err, 'Google sign-in failed'));
@@ -98,10 +158,19 @@ export function AuthModal({
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    let resolvedAge: number | null = null;
+    if (mode === 'signup') {
+      const parsed = parseAgeOrError(true);
+      if (!parsed.valid) return;
+      resolvedAge = parsed.age;
+    }
+
     setLoading(true);
     try {
       if (mode === 'signup') {
         await signUpWithEmail(email.trim(), password);
+        await syncRegistrationDemographics(resolvedAge, gender);
         setVerificationSent(true);
       } else {
         await signInWithEmail(email.trim(), password);
@@ -116,7 +185,7 @@ export function AuthModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/70 p-4 backdrop-blur-md"
       role="dialog"
       aria-modal="true"
       aria-label="Authentication"
@@ -124,19 +193,19 @@ export function AuthModal({
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 12 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
-        className="glass-panel relative w-full max-w-md rounded-3xl border border-[#B9A4FA]/20 p-7 shadow-glow-md"
+        className="glass-panel relative my-auto w-full max-w-md rounded-3xl border border-[#B9A4FA]/20 p-7 shadow-glow-md"
       >
         <button
           type="button"
           onClick={onClose}
           aria-label="Close authentication modal"
-          className="absolute right-5 top-5 flex h-9 w-9 items-center justify-center rounded-full text-[#85869C] hover:bg-white/10 hover:text-[#F4EFFF]"
+          className="absolute right-5 top-5 flex h-9 w-9 items-center justify-center rounded-full text-[#5A5B70] hover:bg-black/5 hover:text-[#10111A] dark:text-[#85869C] dark:hover:bg-white/10 dark:hover:text-[#F4EFFF]"
         >
           <X className="h-5 w-5" />
         </button>
 
         <div className="mb-6 text-center">
-          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#B9A4FA]/15 text-[#B9A4FA]">
+          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#B9A4FA]/15 text-[#7C5DFA] dark:text-[#B9A4FA]">
             <Sparkles className="h-5 w-5" />
           </div>
           <h2 className="text-2xl font-semibold tracking-tight text-[#10111A] dark:text-[#F4EFFF]">
@@ -146,7 +215,7 @@ export function AuthModal({
         </div>
 
         {!isFirebaseConfigured && (
-          <div className="mb-5 flex items-start gap-2.5 rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+          <div className="mb-5 flex items-start gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
               Firebase Authentication is not configured yet. Add <code>VITE_FIREBASE_*</code> keys
@@ -156,13 +225,13 @@ export function AuthModal({
         )}
 
         {error && (
-          <div className="mb-4 rounded-2xl border border-rose-400/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+          <div className="mb-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
             {error}
           </div>
         )}
 
         {verificationSent && (
-          <div className="mb-4 rounded-2xl border border-emerald-400/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+          <div className="mb-4 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-200">
             We sent a verification link to your email address.
           </div>
         )}
@@ -171,7 +240,7 @@ export function AuthModal({
           type="button"
           disabled={loading || !isFirebaseConfigured}
           onClick={handleGoogle}
-          className="min-h-[48px] mb-4 flex w-full items-center justify-center gap-3 rounded-full bg-[#F4EFFF] px-5 text-sm font-semibold text-[#10111A] transition hover:bg-white disabled:opacity-50"
+          className="mb-4 flex min-h-[48px] w-full items-center justify-center gap-3 rounded-full border border-black/10 bg-[#F4EFFF] px-5 text-sm font-semibold text-[#10111A] transition hover:bg-white disabled:opacity-50"
         >
           <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
             <path
@@ -194,13 +263,54 @@ export function AuthModal({
           Continue with Google
         </button>
 
-        <div className="my-4 flex items-center gap-3 text-xs text-[#85869C]">
-          <div className="h-px flex-1 bg-white/10" />
+        <div className="my-4 flex items-center gap-3 text-xs text-[#5A5B70] dark:text-[#85869C]">
+          <div className="h-px flex-1 bg-black/10 dark:bg-white/10" />
           <span>or continue with email</span>
-          <div className="h-px flex-1 bg-white/10" />
+          <div className="h-px flex-1 bg-black/10 dark:bg-white/10" />
         </div>
 
         <form onSubmit={handleEmailSubmit} className="space-y-3">
+          {mode === 'signup' && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                  Age
+                </label>
+                <input
+                  type="number"
+                  required
+                  min={13}
+                  max={120}
+                  value={ageInput}
+                  onChange={(e) => setAgeInput(e.target.value)}
+                  placeholder="e.g. 22"
+                  aria-label="Age"
+                  className="min-h-[46px] w-full rounded-2xl border border-black/10 bg-black/5 px-4 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                  Gender
+                </label>
+                <select
+                  required
+                  value={gender === 'unspecified' ? '' : gender}
+                  onChange={(e) => setGender((e.target.value as Gender) || 'unspecified')}
+                  aria-label="Gender"
+                  className="min-h-[46px] w-full rounded-2xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                >
+                  <option value="" disabled>
+                    Select...
+                  </option>
+                  <option value="female">Female</option>
+                  <option value="male">Male</option>
+                  <option value="non_binary">Non-binary</option>
+                  <option value="prefer_not_to_say">Prefer not to say</option>
+                </select>
+              </div>
+            </div>
+          )}
+
           <input
             type="email"
             required
@@ -223,7 +333,7 @@ export function AuthModal({
           <button
             type="submit"
             disabled={loading || !isFirebaseConfigured}
-            className="min-h-[48px] flex w-full items-center justify-center gap-2 rounded-full bg-[#B9A4FA] px-5 text-sm font-semibold text-[#10111A] transition hover:bg-[#D5C9FC] disabled:opacity-50"
+            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full bg-[#B9A4FA] px-5 text-sm font-semibold text-[#10111A] transition hover:bg-[#D5C9FC] disabled:opacity-50"
           >
             <Mail className="h-4 w-4" />
             {loading
@@ -234,7 +344,7 @@ export function AuthModal({
           </button>
         </form>
 
-        <p className="mt-5 text-center text-xs text-[#85869C]">
+        <p className="mt-5 text-center text-xs text-[#5A5B70] dark:text-[#85869C]">
           {mode === 'signup' ? 'Already have an account?' : 'New to FindOne?'}{' '}
           <button
             type="button"

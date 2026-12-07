@@ -23,9 +23,9 @@ const PERSONA_MEDIA_DIR = path.resolve(__dirname, '../../assets/persona-images')
 
 export const mediaRouter = Router();
 
-const SAFE_FILE_ID_REGEX = /^[0-9a-f-]{36}\.(jpg|png|webp|gif|mp4|webm|mov|pdf)$/i;
+const SAFE_FILE_ID_REGEX = /^[0-9a-f-]{36}\.(jpg|png|webp|gif|mp4|webm|mov|ogg|m4a|mp3|wav|pdf)$/i;
 const SAFE_PERSONA_IMAGE_REGEX = /^[a-z0-9_]+\.jpg$/i;
-const SAFE_GCS_KEY_REGEX = /^(avatars|chat)\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(jpg|png|webp|gif|mp4|webm|mov|pdf)$/i;
+const SAFE_GCS_KEY_REGEX = /^(avatars|chat)\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(jpg|png|webp|gif|mp4|webm|mov|ogg|m4a|mp3|wav|pdf)$/i;
 
 mediaRouter.get('/persona/:fileName', (req, res) => {
   const fileName = String(req.params.fileName || '');
@@ -46,7 +46,30 @@ mediaRouter.get('/persona/:fileName', (req, res) => {
   res.sendFile(filePath);
 });
 
-mediaRouter.get('/files/:fileId', (req, res) => {
+const EXT_CONTENT_TYPES: Record<string, string> = {
+  jpg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/mp4',
+  ogg: 'audio/ogg',
+  m4a: 'audio/mp4',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  pdf: 'application/pdf',
+};
+
+function resolvePlayableContentType(fileNameOrKey: string, fallbackType?: string): string {
+  const ext = fileNameOrKey.split('.').pop()?.toLowerCase() ?? '';
+  if (ext === 'mov' || fallbackType === 'video/quicktime') {
+    return 'video/mp4';
+  }
+  return fallbackType || EXT_CONTENT_TYPES[ext] || 'application/octet-stream';
+}
+
+mediaRouter.get('/files/:fileId', async (req, res) => {
   const fileId = String(req.params.fileId || '');
   if (!SAFE_FILE_ID_REGEX.test(fileId)) {
     res.status(400).json({ error: 'Invalid media identifier' });
@@ -59,10 +82,76 @@ mediaRouter.get('/files/:fileId', (req, res) => {
     return;
   }
 
+  let stat;
+  try {
+    stat = await fs.promises.stat(filePath);
+  } catch {
+    res.status(404).json({ error: 'Media file not found' });
+    return;
+  }
+
+  const totalSize = stat.size;
+  const contentType = resolvePlayableContentType(fileId);
+
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.setHeader('Content-Disposition', 'inline');
   res.setHeader('Cache-Control', 'public, max-age=86400');
-  res.sendFile(filePath);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', contentType);
+
+  const range = req.headers.range;
+  if (range && totalSize > 0) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (match) {
+      let start = match[1] ? Number(match[1]) : 0;
+      let end = match[2] ? Number(match[2]) : totalSize - 1;
+      if (!match[1] && match[2]) {
+        const suffixLength = Number(match[2]);
+        start = Math.max(0, totalSize - suffixLength);
+        end = totalSize - 1;
+      }
+      end = Math.min(end, totalSize - 1);
+
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.end();
+        return;
+      }
+
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+
+      const stream = fs.createReadStream(filePath, { start, end });
+      res.on('close', () => stream.destroy());
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      stream.pipe(res);
+      return;
+    }
+  }
+
+  res.setHeader('Content-Length', String(totalSize));
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+
+  const stream = fs.createReadStream(filePath);
+  res.on('close', () => stream.destroy());
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).end();
+    else res.end();
+  });
+  stream.pipe(res);
 });
 
 mediaRouter.get('/gcs/*', async (req, res) => {
@@ -83,7 +172,7 @@ mediaRouter.get('/gcs/*', async (req, res) => {
     const file = storage.bucket(bucketName).file(key);
     const [metadata] = await file.getMetadata();
     const totalSize = Number(metadata.size || 0);
-    const contentType = metadata.contentType || 'application/octet-stream';
+    const contentType = resolvePlayableContentType(key, metadata.contentType);
 
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Content-Disposition', 'inline');
@@ -93,15 +182,32 @@ mediaRouter.get('/gcs/*', async (req, res) => {
 
     const range = req.headers.range;
     if (range && totalSize > 0) {
-      const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
       if (match) {
-        const start = Number(match[1]);
-        const end = match[2] ? Math.min(Number(match[2]), totalSize - 1) : totalSize - 1;
-        if (start <= end && start < totalSize) {
+        let start = match[1] ? Number(match[1]) : 0;
+        let end = match[2] ? Number(match[2]) : totalSize - 1;
+        if (!match[1] && match[2]) {
+          const suffixLength = Number(match[2]);
+          start = Math.max(0, totalSize - suffixLength);
+          end = totalSize - 1;
+        }
+        end = Math.min(end, totalSize - 1);
+
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < totalSize) {
           res.status(206);
           res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
           res.setHeader('Content-Length', String(end - start + 1));
-          file.createReadStream({ start, end }).pipe(res);
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          const gcsStream = file.createReadStream({ start, end });
+          res.on('close', () => gcsStream.destroy());
+          gcsStream.on('error', () => {
+            if (!res.headersSent) res.status(404).end();
+            else res.end();
+          });
+          gcsStream.pipe(res);
           return;
         }
       }
@@ -110,7 +216,17 @@ mediaRouter.get('/gcs/*', async (req, res) => {
     if (totalSize > 0) {
       res.setHeader('Content-Length', String(totalSize));
     }
-    file.createReadStream().pipe(res);
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const gcsStream = file.createReadStream();
+    res.on('close', () => gcsStream.destroy());
+    gcsStream.on('error', () => {
+      if (!res.headersSent) res.status(404).end();
+      else res.end();
+    });
+    gcsStream.pipe(res);
   } catch {
     res.status(404).json({ error: 'Media object not found' });
   }
@@ -242,7 +358,7 @@ mediaRouter.post(
 
     if (!CHAT_MEDIA_MIME_TYPES.has(rawType)) {
       res.status(400).json({
-        error: 'Unsupported file type. Allowed: JPEG, PNG, WebP, GIF, MP4, WebM, MOV, PDF.',
+        error: 'Unsupported file type. Allowed: JPEG, PNG, WebP, GIF, MP4, WebM, MOV, OGG, M4A, MP3, WAV, PDF.',
       });
       return;
     }

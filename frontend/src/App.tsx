@@ -24,6 +24,9 @@ const ProfilePage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
 );
+const PlusPage = lazy(() =>
+  import('./pages/PlusPage').then((m) => ({ default: m.PlusPage })),
+);
 
 function RequireAuthRoute({ children }: { children: React.ReactNode }) {
   const { firebaseUser, loadingAuth } = useAuth();
@@ -90,6 +93,7 @@ export function App() {
                   </RequireAuthRoute>
                 }
               />
+              <Route path="/plus" element={<PlusPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </Suspense>

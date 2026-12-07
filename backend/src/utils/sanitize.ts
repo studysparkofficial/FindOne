@@ -23,3 +23,24 @@ export function sanitizeStringArray(items: string[], maxItems = 15, maxItemLengt
   }
   return result;
 }
+
+export function sanitizeProfilePrompts(
+  items: Array<{ question?: unknown; answer?: unknown }> | undefined | null,
+  maxItems = 3,
+): Array<{ question: string; answer: string }> {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const out: Array<{ question: string; answer: string }> = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const question = sanitizeText(String(item.question ?? ''), 120);
+    const answer = sanitizeText(String(item.answer ?? ''), 280);
+    if (!question || !answer) continue;
+    const key = question.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ question, answer });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}

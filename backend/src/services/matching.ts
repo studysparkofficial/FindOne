@@ -1,11 +1,15 @@
 import { matchingWeights } from '../config/env.js';
+import { formatPublicLocation } from '../data/locations.js';
 import type {
   AgeGroup,
   Availability,
   CommitmentLevel,
   DiscoverableCandidate,
+  Gender,
   MatchingWeights,
+  ProfilePrompt,
   PublicMatchResult,
+  RoleStatus,
 } from '../types/domain.js';
 import type { EmbeddingProvider, ExplanationProvider } from './ai/providers.js';
 
@@ -20,6 +24,7 @@ export interface MatchQueryInput {
   commitmentLevel?: CommitmentLevel;
   availability?: Availability;
   preferredLanguage?: string;
+  profilePrompts?: ProfilePrompt[];
   embedding?: number[] | null;
 }
 
@@ -34,8 +39,17 @@ export function buildProfileEmbeddingText(input: {
   experienceText?: string;
   interests?: string[];
   connectionPreferences?: string[];
+  roleStatus?: RoleStatus;
+  profilePrompts?: ProfilePrompt[];
 }): string {
   const parts = [`Goals and ambitions: ${input.goalsText.trim()}`];
+  if (input.roleStatus && input.roleStatus !== 'unspecified') {
+    const roleLabel =
+      input.roleStatus === 'worker'
+        ? 'Working professional'
+        : input.roleStatus.charAt(0).toUpperCase() + input.roleStatus.slice(1);
+    parts.push(`Current role: ${roleLabel}`);
+  }
   if (input.experienceText && input.experienceText.trim()) {
     parts.push(`Experience and background: ${input.experienceText.trim()}`);
   }
@@ -44,6 +58,14 @@ export function buildProfileEmbeddingText(input: {
   }
   if (input.connectionPreferences && input.connectionPreferences.length > 0) {
     parts.push(`Looking for: ${input.connectionPreferences.join(', ')}`);
+  }
+  if (input.profilePrompts && input.profilePrompts.length > 0) {
+    const promptLines = input.profilePrompts
+      .filter((p) => p.question.trim() && p.answer.trim())
+      .map((p) => `${p.question.trim()}: ${p.answer.trim()}`);
+    if (promptLines.length > 0) {
+      parts.push(`Prompts: ${promptLines.join(' | ')}`);
+    }
   }
   return parts.join('\n');
 }
@@ -252,6 +274,7 @@ export async function rankAndExplainMatches(params: {
         experienceText: query.experienceText,
         interests: query.interests ?? [],
         connectionPreferences: query.connectionPreferences ?? [],
+        profilePrompts: query.profilePrompts ?? [],
       },
       candidate: {
         displayName: item.candidate.displayName,
@@ -259,8 +282,16 @@ export async function rankAndExplainMatches(params: {
         experienceText: item.candidate.experienceText,
         interests: item.candidate.interests,
         connectionPreferences: item.candidate.connectionPreferences,
+        profilePrompts: item.candidate.profilePrompts ?? [],
       },
       sharedInterests: item.sharedInterests,
+    });
+
+    const publicLocation = formatPublicLocation({
+      country: item.candidate.country,
+      state: item.candidate.state,
+      locationVisibility: item.candidate.locationVisibility,
+      ageGroup: item.candidate.ageGroup,
     });
 
     results.push({
@@ -268,11 +299,21 @@ export async function rankAndExplainMatches(params: {
       displayName: item.candidate.displayName,
       avatarUrl: item.candidate.avatarUrl,
       avatarType: item.candidate.avatarType,
+      age: item.candidate.age ?? null,
+      gender: (item.candidate.gender ?? 'unspecified') as Gender,
+      roleStatus: (item.candidate.roleStatus ?? 'unspecified') as RoleStatus,
+      country: publicLocation.country,
+      state: publicLocation.state,
+      regionVerified: Boolean(item.candidate.regionVerified),
       goalsText: item.candidate.goalsText,
       experienceText: item.candidate.experienceText,
       sharedInterests: item.sharedInterests,
       interests: item.candidate.interests,
       connectionPreferences: item.candidate.connectionPreferences,
+      commitmentLevel: item.candidate.commitmentLevel,
+      availability: item.candidate.availability,
+      profilePrompts: item.candidate.profilePrompts ?? [],
+      activeToday: Boolean(item.candidate.activeToday),
       whyConnect,
     });
   }
@@ -281,7 +322,12 @@ export async function rankAndExplainMatches(params: {
 }
 
 export interface PacingSelectionParams {
-  pacing: { realShownSinceAi: number; nextAiAfter: number };
+  pacing: {
+    realShownSinceAi: number;
+    nextAiAfter: number;
+    totalRealShown?: number;
+    totalAiShown?: number;
+  };
   allowAi: boolean;
   findRealMatch: () => Promise<PublicMatchResult | null>;
   findAiMatch: () => Promise<PublicMatchResult | null>;
@@ -290,10 +336,13 @@ export interface PacingSelectionParams {
 export async function selectNextMatchWithPacing(
   params: PacingSelectionParams,
 ): Promise<{ match: PublicMatchResult | null; kind: 'real' | 'ai' | null }> {
-  const preferAiTurn =
-    params.allowAi && params.pacing.realShownSinceAi >= params.pacing.nextAiAfter;
+  const totalShown =
+    (params.pacing.totalRealShown ?? 0) + (params.pacing.totalAiShown ?? 0);
+  const slot = totalShown % 5;
+  // 5-card cycle: [Real, Real, AI, Real, AI] -> main priority is Real (3/5), with 2/5 AI.
+  const isAiSlot = params.allowAi && (slot === 2 || slot === 4);
 
-  if (preferAiTurn) {
+  if (isAiSlot) {
     const aiMatch = await params.findAiMatch();
     if (aiMatch) {
       return { match: aiMatch, kind: 'ai' };

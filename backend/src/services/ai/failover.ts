@@ -30,21 +30,16 @@ function splitApiKeys(...rawValues: Array<string | undefined>): string[] {
 
 export function getGeminiApiKeys(): string[] {
   return splitApiKeys(
-    process.env.GEMINI_API_KEY,
-    env.GEMINI_API_KEY,
-    process.env.GEMINI_API_KEYS,
-    env.GEMINI_API_KEYS,
+    process.env.GEMINI_API_KEY ?? env.GEMINI_API_KEY,
+    process.env.GEMINI_API_KEYS ?? env.GEMINI_API_KEYS,
   );
 }
 
 export function getOpenAiApiKeys(): string[] {
   return splitApiKeys(
-    process.env.OPENAI_API_KEY,
-    env.OPENAI_API_KEY,
-    process.env.CHATGPT_API_KEY,
-    env.CHATGPT_API_KEY,
-    process.env.OPENAI_API_KEYS,
-    env.OPENAI_API_KEYS,
+    process.env.OPENAI_API_KEY ?? env.OPENAI_API_KEY,
+    process.env.CHATGPT_API_KEY ?? env.CHATGPT_API_KEY,
+    process.env.OPENAI_API_KEYS ?? env.OPENAI_API_KEYS,
   );
 }
 

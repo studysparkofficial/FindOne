@@ -3,7 +3,9 @@ import { z } from 'zod';
 import {
   blockUser,
   createReport,
+  listBlockedUsers,
   listNotifications,
+  markAllNotificationsRead,
   markNotificationRead,
   unblockUser,
 } from '../db/repository.js';
@@ -18,6 +20,13 @@ const blockSchema = z.object({
   targetUserId: z.string().uuid(),
 });
 
+const uuidParamSchema = z.string().uuid();
+
+safetyRouter.get('/blocked', async (req: AuthenticatedRequest, res) => {
+  const blockedUsers = await listBlockedUsers(req.authUser!.id);
+  res.json({ blockedUsers });
+});
+
 safetyRouter.post('/block', async (req: AuthenticatedRequest, res) => {
   const parsed = blockSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -29,7 +38,12 @@ safetyRouter.post('/block', async (req: AuthenticatedRequest, res) => {
 });
 
 safetyRouter.delete('/block/:userId', async (req: AuthenticatedRequest, res) => {
-  await unblockUser(req.authUser!.id, String(req.params.userId));
+  const parsedId = uuidParamSchema.safeParse(String(req.params.userId || ''));
+  if (!parsedId.success) {
+    res.status(400).json({ error: 'Invalid userId' });
+    return;
+  }
+  await unblockUser(req.authUser!.id, parsedId.data);
   res.json({ unblocked: true });
 });
 
@@ -57,6 +71,11 @@ safetyRouter.post('/report', async (req: AuthenticatedRequest, res) => {
 safetyRouter.get('/notifications', async (req: AuthenticatedRequest, res) => {
   const notifications = await listNotifications(req.authUser!.id);
   res.json({ notifications });
+});
+
+safetyRouter.post('/notifications/read-all', async (req: AuthenticatedRequest, res) => {
+  await markAllNotificationsRead(req.authUser!.id);
+  res.json({ ok: true });
 });
 
 safetyRouter.post('/notifications/:id/read', async (req: AuthenticatedRequest, res) => {

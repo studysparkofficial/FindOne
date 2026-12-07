@@ -1,31 +1,100 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ArrowLeft, ArrowRight, Camera, Check, ShieldCheck, Sparkles, Upload } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Camera, Check, MapPin, ShieldCheck, Sparkles, Upload } from 'lucide-react';
 import { AmbientCanvas } from '../components/AmbientCanvas';
 import { AuthModal } from '../components/AuthModal';
 import { AvatarCropperModal } from '../components/AvatarCropperModal';
 import { GeneratedAvatar } from '../components/GeneratedAvatar';
 import { Logo } from '../components/Logo';
 import { useAuth } from '../context/AuthContext';
-import { CONNECTION_PREFERENCES, type AgeGroup } from '../types';
+import { COUNTRIES_AND_STATES, getStatesForCountry } from '../data/locations';
+import { CONNECTION_PREFERENCES, type AgeGroup, type Gender, type RoleStatus } from '../types';
 
 const TOTAL_STEPS = 5;
+const MIN_GOAL_WORDS = 3;
+const MIN_GOAL_CHARS = 10;
 
 export function OnboardingPage() {
   const navigate = useNavigate();
-  const { firebaseUser, onboardingDraft, setOnboardingDraft, syncOnboardingToProfile } = useAuth();
+  const {
+    firebaseUser,
+    onboardingDraft,
+    setOnboardingDraft,
+    syncOnboardingToProfile,
+    detectedLocation,
+  } = useAuth();
   const [step, setStep] = useState(1);
   const [cropFile, setCropFile] = useState<File | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [interestInput, setInterestInput] = useState('');
+  const [autoDetectedApplied, setAutoDetectedApplied] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    if (autoDetectedApplied || !detectedLocation?.detected || !detectedLocation.country) return;
+    setOnboardingDraft((prev) => {
+      if (prev.country?.trim()) return prev;
+      return {
+        ...prev,
+        country: detectedLocation.country ?? '',
+        state: prev.state?.trim() ? prev.state : (detectedLocation.state ?? ''),
+        city: prev.city?.trim() ? prev.city : (detectedLocation.city ?? ''),
+      };
+    });
+    setAutoDetectedApplied(true);
+  }, [autoDetectedApplied, detectedLocation, setOnboardingDraft]);
+
   const maxStep = firebaseUser ? TOTAL_STEPS : 6;
+  const availableStates = getStatesForCountry(onboardingDraft.country);
+
+  const trimmedGoals = onboardingDraft.goalsText.trim();
+  const goalCharCount = trimmedGoals.length;
+  const goalWordCount = trimmedGoals ? trimmedGoals.split(/\s+/).filter(Boolean).length : 0;
+  const goalsReady =
+    (goalWordCount >= MIN_GOAL_WORDS && goalCharCount >= MIN_GOAL_CHARS) || goalCharCount >= 15;
+  const wordsRemaining = Math.max(0, MIN_GOAL_WORDS - goalWordCount);
+  const charsRemaining = Math.max(0, MIN_GOAL_CHARS - goalCharCount);
+
+  const nameReady = onboardingDraft.displayName.trim().length >= 1;
+  const ageReady =
+    typeof onboardingDraft.age === 'number' &&
+    onboardingDraft.age >= 13 &&
+    onboardingDraft.age <= 120;
+  const genderReady = Boolean(onboardingDraft.gender && onboardingDraft.gender !== 'unspecified');
+  const roleReady = Boolean(
+    onboardingDraft.roleStatus && onboardingDraft.roleStatus !== 'unspecified',
+  );
+  const countryReady = Boolean(onboardingDraft.country && onboardingDraft.country.trim().length > 0);
+  const stateReady =
+    availableStates.length === 0 ||
+    Boolean(onboardingDraft.state && onboardingDraft.state.trim().length > 0);
+  const step1Ready = nameReady && ageReady && genderReady && roleReady && countryReady && stateReady;
+
+  const missingStep1Fields: string[] = [];
+  if (!nameReady) missingStep1Fields.push('name');
+  if (!ageReady) {
+    missingStep1Fields.push(
+      typeof onboardingDraft.age === 'number' &&
+        (onboardingDraft.age < 13 || onboardingDraft.age > 120)
+        ? 'valid age (13–120)'
+        : 'age',
+    );
+  }
+  if (!genderReady) missingStep1Fields.push('gender');
+  if (!roleReady) missingStep1Fields.push('role');
+  if (!countryReady) missingStep1Fields.push('country');
+  else if (!stateReady) missingStep1Fields.push('state');
+
+  const formatMissingFields = (fields: string[]) => {
+    if (fields.length <= 1) return fields[0] ?? '';
+    if (fields.length === 2) return `${fields[0]} and ${fields[1]}`;
+    return `${fields.slice(0, -1).join(', ')}, and ${fields[fields.length - 1]}`;
+  };
 
   const canProceed = () => {
-    if (step === 1) return onboardingDraft.displayName.trim().length >= 1;
-    if (step === 3) return onboardingDraft.goalsText.trim().length >= 10;
+    if (step === 1) return step1Ready;
+    if (step === 3) return goalsReady;
     return true;
   };
 
@@ -135,6 +204,173 @@ export function OnboardingPage() {
                     placeholder="Your name"
                     className="mt-7 min-h-[54px] w-full rounded-2xl border border-black/10 bg-black/5 px-5 text-lg text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
                   />
+
+                  <div className="mt-5 grid gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                        Age
+                      </label>
+                      <input
+                        type="number"
+                        min={13}
+                        max={120}
+                        value={typeof onboardingDraft.age === 'number' ? onboardingDraft.age : ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          if (!raw) {
+                            setOnboardingDraft((prev) => ({ ...prev, age: null }));
+                            return;
+                          }
+                          const parsed = Number.parseInt(raw, 10);
+                          if (Number.isFinite(parsed)) {
+                            setOnboardingDraft((prev) => ({
+                              ...prev,
+                              age: parsed,
+                              ageGroup: parsed < 18 ? 'minor_13_17' : 'adult_18_plus',
+                            }));
+                          }
+                        }}
+                        placeholder="e.g. 22"
+                        aria-label="Your age"
+                        className="mt-1.5 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                        Gender
+                      </label>
+                      <select
+                        value={onboardingDraft.gender ?? 'unspecified'}
+                        onChange={(e) =>
+                          setOnboardingDraft((prev) => ({
+                            ...prev,
+                            gender: e.target.value as Gender,
+                          }))
+                        }
+                        aria-label="Gender"
+                        className="mt-1.5 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                      >
+                        <option value="unspecified">Select gender...</option>
+                        <option value="female">Female</option>
+                        <option value="male">Male</option>
+                        <option value="non_binary">Non-binary</option>
+                        <option value="prefer_not_to_say">Prefer not to say</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                        I am a
+                      </label>
+                      <select
+                        value={onboardingDraft.roleStatus ?? 'unspecified'}
+                        onChange={(e) =>
+                          setOnboardingDraft((prev) => ({
+                            ...prev,
+                            roleStatus: e.target.value as RoleStatus,
+                          }))
+                        }
+                        aria-label="Current role"
+                        className="mt-1.5 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                      >
+                        <option value="unspecified">Select role...</option>
+                        <option value="student">Student</option>
+                        <option value="worker">Working Professional</option>
+                        <option value="founder">Founder / Builder</option>
+                        <option value="freelancer">Freelancer / Creative</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                        Country
+                      </label>
+                      <select
+                        value={onboardingDraft.country ?? ''}
+                        onChange={(e) => {
+                          const nextCountry = e.target.value;
+                          setOnboardingDraft((prev) => ({
+                            ...prev,
+                            country: nextCountry,
+                            state: '',
+                          }));
+                        }}
+                        aria-label="Country"
+                        className="mt-1.5 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                      >
+                        <option value="">Select country...</option>
+                        {COUNTRIES_AND_STATES.map((c) => (
+                          <option key={c.code} value={c.name}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                        State / Region
+                      </label>
+                      {availableStates.length > 0 ? (
+                        <select
+                          value={onboardingDraft.state ?? ''}
+                          onChange={(e) =>
+                            setOnboardingDraft((prev) => ({
+                              ...prev,
+                              state: e.target.value,
+                            }))
+                          }
+                          aria-label="State or region"
+                          className="mt-1.5 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                        >
+                          <option value="">Select state...</option>
+                          {availableStates.map((st) => (
+                            <option key={st} value={st}>
+                              {st}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          maxLength={80}
+                          value={onboardingDraft.state ?? ''}
+                          onChange={(e) =>
+                            setOnboardingDraft((prev) => ({ ...prev, state: e.target.value }))
+                          }
+                          placeholder={
+                            onboardingDraft.country ? 'Enter state or region' : 'Select country first'
+                          }
+                          disabled={!onboardingDraft.country}
+                          aria-label="State or region"
+                          className="mt-1.5 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none disabled:opacity-50 dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  {detectedLocation?.detected && detectedLocation.country && (
+                    <p className="mt-2.5 inline-flex items-center gap-1.5 text-[11px] text-[#5A5B70] dark:text-[#85869C]">
+                      <MapPin className="h-3.5 w-3.5 text-[#7C5DFA] dark:text-[#B9A4FA]" />
+                      Suggested from your region:{' '}
+                      {[detectedLocation.state, detectedLocation.country].filter(Boolean).join(', ')}
+                    </p>
+                  )}
+
+                  {!step1Ready && (
+                    <p
+                      aria-live="polite"
+                      className="mt-4 text-xs font-medium text-[#6F4CE6] dark:text-[#D5C9FC]"
+                    >
+                      Fill in your {formatMissingFields(missingStep1Fields)} to continue.
+                    </p>
+                  )}
+
+                  <p className="mt-4 text-[11px] text-[#5A5B70] dark:text-[#85869C]">
+                    New accounts include a 3-day Free Explorer Trial to filter by gender, country, and state.
+                  </p>
                 </div>
               )}
 
@@ -218,6 +454,40 @@ export function OnboardingPage() {
                     placeholder="I want to become an AI engineer, build my own startup, travel the world and find someone who is equally passionate about technology."
                     className="mt-6 w-full resize-y rounded-2xl border border-black/10 bg-black/5 p-4 text-base leading-relaxed text-[#10111A] placeholder-[#85869C]/70 focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
                   />
+
+                  <div
+                    aria-live="polite"
+                    className="mt-2.5 flex items-center justify-between gap-3 text-xs"
+                  >
+                    {goalsReady ? (
+                      <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
+                        <Check className="h-3.5 w-3.5" />
+                        Ready to continue
+                      </span>
+                    ) : wordsRemaining > 0 ? (
+                      <span className="font-medium text-[#6F4CE6] dark:text-[#D5C9FC]">
+                        Write {wordsRemaining} more {wordsRemaining === 1 ? 'word' : 'words'} to
+                        continue (minimum {MIN_GOAL_WORDS} words)
+                      </span>
+                    ) : (
+                      <span className="font-medium text-[#6F4CE6] dark:text-[#D5C9FC]">
+                        Add {charsRemaining} more{' '}
+                        {charsRemaining === 1 ? 'character' : 'characters'} to continue
+                      </span>
+                    )}
+
+                    <span
+                      className={`tabular-nums font-medium ${
+                        goalsReady
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-[#5A5B70] dark:text-[#85869C]'
+                      }`}
+                    >
+                      {goalsReady
+                        ? `${goalWordCount} ${goalWordCount === 1 ? 'word' : 'words'}`
+                        : `${goalWordCount} / ${MIN_GOAL_WORDS} words`}
+                    </span>
+                  </div>
 
                   <div className="mt-4">
                     <label className="text-xs font-medium text-[#85869C]">
@@ -392,13 +662,13 @@ export function OnboardingPage() {
                 </div>
               )}
 
-              {step <= TOTAL_STEPS && (
+              {step <= TOTAL_STEPS && (step >= 4 || canProceed()) && (
                 <div className="mt-8 flex items-center justify-between gap-4">
                   {step >= 4 ? (
                     <button
                       type="button"
                       onClick={handleNext}
-                      className="min-h-[44px] text-sm font-medium text-[#85869C] hover:text-[#F4EFFF]"
+                      className="min-h-[44px] text-sm font-medium text-[#5A5B70] hover:text-[#10111A] dark:text-[#85869C] dark:hover:text-[#F4EFFF]"
                     >
                       Skip for now
                     </button>
@@ -406,24 +676,25 @@ export function OnboardingPage() {
                     <div />
                   )}
 
-                  <button
-                    type="button"
-                    disabled={!canProceed()}
-                    onClick={handleNext}
-                    className="inline-flex min-h-[48px] items-center gap-2 rounded-full bg-[#B9A4FA] px-7 text-sm font-semibold text-[#10111A] shadow-glow-sm transition hover:bg-[#D5C9FC] disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    {step === TOTAL_STEPS && firebaseUser ? (
-                      <>
-                        <Sparkles className="h-4 w-4" />
-                        Find My Person
-                      </>
-                    ) : (
-                      <>
-                        Continue
-                        <ArrowRight className="h-4 w-4" />
-                      </>
-                    )}
-                  </button>
+                  {canProceed() && (
+                    <button
+                      type="button"
+                      onClick={handleNext}
+                      className="inline-flex min-h-[48px] items-center gap-2 rounded-full bg-[#B9A4FA] px-7 text-sm font-semibold text-[#10111A] shadow-glow-sm transition hover:bg-[#D5C9FC]"
+                    >
+                      {step === TOTAL_STEPS && firebaseUser ? (
+                        <>
+                          <Sparkles className="h-4 w-4" />
+                          Find My Person
+                        </>
+                      ) : (
+                        <>
+                          Continue
+                          <ArrowRight className="h-4 w-4" />
+                        </>
+                      )}
+                    </button>
+                  )}
                 </div>
               )}
             </motion.div>

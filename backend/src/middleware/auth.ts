@@ -34,7 +34,7 @@ export async function requireAuth(
       emailVerified: decoded.emailVerified,
     });
     if (!user.isActive) {
-      res.status(403).json({ error: 'Account is deactivated' });
+      res.status(423).json({ error: 'Account is deactivated', code: 'ACCOUNT_DEACTIVATED' });
       return;
     }
     req.authUser = user;

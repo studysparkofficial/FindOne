@@ -1,11 +1,20 @@
 import type { User as FirebaseUser } from 'firebase/auth';
 import { onAuthStateChanged } from 'firebase/auth';
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { fetchMyProfile, saveMyProfile, uploadImageWithPresignedUrl } from '../services/api';
+import {
+  detectMyLocation,
+  fetchMyProfile,
+  saveMyProfile,
+  uploadImageWithPresignedUrl,
+} from '../services/api';
 import { auth, isFirebaseConfigured, signOutUser } from '../services/firebase';
 import {
   DEFAULT_ONBOARDING_DRAFT,
+  type AgeGroup,
   type ConnectionItem,
+  type DetectedLocation,
+  type EntitlementInfo,
+  type Gender,
   type MatchProfile,
   type OnboardingDraft,
   type UserProfile,
@@ -59,26 +68,70 @@ export function removeLocalKey(key: string): void {
   }
 }
 
-function profileToDraft(profile: UserProfile): OnboardingDraft {
+function profileToDraft(profile: UserProfile, ageGroup?: AgeGroup): OnboardingDraft {
+  const derivedGroup: AgeGroup =
+    typeof profile.age === 'number'
+      ? profile.age < 18
+        ? 'minor_13_17'
+        : 'adult_18_plus'
+      : ageGroup ?? 'adult_18_plus';
   return {
     displayName: profile.displayName || '',
     avatarUrl: profile.avatarUrl ?? null,
     avatarPreviewDataUrl: profile.avatarUrl ?? null,
     avatarType: profile.avatarType ?? 'generated',
+    age: profile.age ?? null,
+    gender: profile.gender ?? 'unspecified',
+    roleStatus: profile.roleStatus ?? 'unspecified',
+    country: profile.country || '',
+    state: profile.state || '',
+    city: profile.city || '',
+    locationVisibility: profile.locationVisibility ?? 'state_country',
     goalsText: profile.goalsText || '',
     experienceText: profile.experienceText || '',
     interests: profile.interests || [],
     connectionPreferences: profile.connectionPreferences || [],
     commitmentLevel: profile.commitmentLevel || 'unspecified',
     availability: profile.availability || 'unspecified',
-    ageGroup: 'adult_18_plus',
+    ageGroup: derivedGroup,
+    profilePrompts: profile.profilePrompts || [],
   };
 }
+
+export interface AccountDemographics {
+  age: number | null;
+  ageGroup: AgeGroup;
+  gender: Gender;
+}
+
+const DEFAULT_DEMOGRAPHICS: AccountDemographics = {
+  age: null,
+  ageGroup: 'adult_18_plus',
+  gender: 'unspecified',
+};
+
+const DEFAULT_ENTITLEMENT: EntitlementInfo = {
+  planTier: 'free',
+  effectiveTier: 'trial',
+  isTrialActive: true,
+  isPlusActive: false,
+  canUsePremiumFilters: true,
+  trialStartedAt: null,
+  trialEndsAt: null,
+  trialHoursRemaining: 72,
+  trialDaysRemaining: 3,
+  plusExpiresAt: null,
+};
 
 interface AuthContextValue {
   firebaseUser: FirebaseUser | null;
   backendUserId: string | null;
   profile: UserProfile | null;
+  accountDemographics: AccountDemographics;
+  entitlement: EntitlementInfo;
+  setEntitlement: (next: EntitlementInfo) => void;
+  detectedLocation: DetectedLocation | null;
+  refreshDetectedLocation: () => Promise<DetectedLocation | null>;
   isReturningUser: boolean;
   loadingAuth: boolean;
   isFirebaseConfigured: boolean;
@@ -89,6 +142,7 @@ interface AuthContextValue {
   setPendingMatch: (match: MatchProfile | null) => void;
   skippedIds: string[];
   addSkippedId: (id: string) => void;
+  clearSkippedIds: () => void;
   cachedConnections: CachedConnectionsState;
   setCachedConnections: (connections: CachedConnectionsState) => void;
   setProfileOptimistic: (nextProfile: UserProfile) => void;
@@ -104,6 +158,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [backendUserId, setBackendUserId] = useState<string | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [accountDemographics, setAccountDemographics] =
+    useState<AccountDemographics>(DEFAULT_DEMOGRAPHICS);
+  const [entitlement, setEntitlement] = useState<EntitlementInfo>(DEFAULT_ENTITLEMENT);
+  const [detectedLocation, setDetectedLocation] = useState<DetectedLocation | null>(null);
   const [isReturningUser, setIsReturningUser] = useState<boolean>(false);
   const [loadingAuth, setLoadingAuth] = useState<boolean>(isFirebaseConfigured);
 
@@ -150,6 +208,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [firebaseUser?.uid],
   );
 
+  const clearSkippedIds = useCallback(() => {
+    setSkippedIds([]);
+    removeLocalKey(SKIPPED_IDS_KEY);
+    const uid = auth?.currentUser?.uid ?? firebaseUser?.uid;
+    if (uid) {
+      removeLocalKey(userStorageKey(uid, 'skipped'));
+    }
+  }, [firebaseUser?.uid]);
+
   const setCachedConnections = useCallback(
     (connections: CachedConnectionsState) => {
       setCachedConnectionsState(connections);
@@ -177,7 +244,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const applyRestoredUserState = useCallback(
-    (uid: string, loadedProfile: UserProfile | null) => {
+    (uid: string, loadedProfile: UserProfile | null, demographics?: AccountDemographics) => {
       if (!loadedProfile) return;
       saveLocalJson(userStorageKey(uid, 'profile'), loadedProfile);
       saveLocalJson(userStorageKey(uid, 'has_logged_in'), true);
@@ -186,25 +253,58 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Populate draft from saved profile if draft is blank so returning users see all prior data
       setOnboardingDraft((prev) => {
         if (prev.goalsText.trim().length >= 10) return prev;
-        return profileToDraft(loadedProfile);
+        return profileToDraft(loadedProfile, demographics?.ageGroup);
       });
     },
     [],
   );
+
+  const refreshDetectedLocation = useCallback(async (): Promise<DetectedLocation | null> => {
+    try {
+      const detected = await detectMyLocation();
+      setDetectedLocation(detected);
+      return detected;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshDetectedLocation();
+  }, [refreshDetectedLocation]);
 
   const refreshProfile = useCallback(async () => {
     const currentUser = auth?.currentUser;
     if (!currentUser) {
       setBackendUserId(null);
       setProfile(null);
+      setAccountDemographics(DEFAULT_DEMOGRAPHICS);
+      setEntitlement(DEFAULT_ENTITLEMENT);
       return;
     }
     try {
       const data = await fetchMyProfile();
+      const demographics: AccountDemographics = {
+        age: data.user.age ?? null,
+        ageGroup: data.user.ageGroup ?? 'adult_18_plus',
+        gender: data.user.gender ?? 'unspecified',
+      };
       setBackendUserId(data.user.id);
+      setAccountDemographics(demographics);
+      if (data.entitlement) {
+        setEntitlement(data.entitlement);
+      }
       setProfile(data.profile);
       if (data.profile) {
-        applyRestoredUserState(currentUser.uid, data.profile);
+        applyRestoredUserState(currentUser.uid, data.profile, demographics);
+      } else if (demographics.age !== null || demographics.gender !== 'unspecified') {
+        setOnboardingDraft((prev) => ({
+          ...prev,
+          age: prev.age ?? demographics.age,
+          ageGroup: demographics.age !== null ? demographics.ageGroup : prev.ageGroup,
+          gender:
+            prev.gender && prev.gender !== 'unspecified' ? prev.gender : demographics.gender,
+        }));
       }
     } catch (err) {
       console.error('Failed to load profile:', err);
@@ -276,6 +376,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } else {
         setBackendUserId(null);
         setProfile(null);
+        setAccountDemographics(DEFAULT_DEMOGRAPHICS);
+        setEntitlement(DEFAULT_ENTITLEMENT);
         setIsReturningUser(false);
         setCachedConnectionsState(EMPTY_CONNECTIONS);
         setLoadingAuth(false);
@@ -301,27 +403,59 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
+      const resolvedAge = onboardingDraft.age ?? accountDemographics.age ?? null;
+      const resolvedGender =
+        onboardingDraft.gender && onboardingDraft.gender !== 'unspecified'
+          ? onboardingDraft.gender
+          : accountDemographics.gender;
+
       const saved = await saveMyProfile({
         displayName: onboardingDraft.displayName.trim() || currentUser.displayName || 'Dreamer',
         avatarUrl: resolvedAvatarUrl,
         avatarType: resolvedAvatarUrl ? 'uploaded' : onboardingDraft.avatarType,
+        age: resolvedAge,
+        gender: resolvedGender,
+        roleStatus: onboardingDraft.roleStatus ?? 'unspecified',
+        country: onboardingDraft.country?.trim() || '',
+        state: onboardingDraft.state?.trim() || '',
+        city: onboardingDraft.city?.trim() || '',
+        locationVisibility: onboardingDraft.locationVisibility ?? 'state_country',
         goalsText: onboardingDraft.goalsText.trim(),
         experienceText: onboardingDraft.experienceText.trim(),
         interests: onboardingDraft.interests,
         connectionPreferences: onboardingDraft.connectionPreferences,
         commitmentLevel: onboardingDraft.commitmentLevel,
         availability: onboardingDraft.availability,
+        profilePrompts: onboardingDraft.profilePrompts ?? [],
         isDiscoverable: consentDiscoverable,
         consentDiscoverable,
         consentAiMatching: true,
         showOnlineStatus: true,
       });
       setProfile(saved.profile);
+      if (saved.entitlement) {
+        setEntitlement(saved.entitlement);
+      }
+      if (typeof saved.profile.age === 'number' || (saved.profile.gender && saved.profile.gender !== 'unspecified')) {
+        setAccountDemographics((prev) => ({
+          age: saved.profile.age ?? prev.age,
+          ageGroup:
+            typeof saved.profile.age === 'number'
+              ? saved.profile.age < 18
+                ? 'minor_13_17'
+                : 'adult_18_plus'
+              : prev.ageGroup,
+          gender:
+            saved.profile.gender && saved.profile.gender !== 'unspecified'
+              ? saved.profile.gender
+              : prev.gender,
+        }));
+      }
       saveLocalJson(userStorageKey(currentUser.uid, 'profile'), saved.profile);
       saveLocalJson(userStorageKey(currentUser.uid, 'has_logged_in'), true);
       return saved.profile;
     },
-    [onboardingDraft, profile],
+    [onboardingDraft, profile, accountDemographics],
   );
 
   const clearUserLocalCache = useCallback(() => {
@@ -341,6 +475,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await signOutUser();
     setBackendUserId(null);
     setProfile(null);
+    setAccountDemographics(DEFAULT_DEMOGRAPHICS);
+    setEntitlement(DEFAULT_ENTITLEMENT);
     setIsReturningUser(false);
     setCachedConnectionsState(EMPTY_CONNECTIONS);
     // Reset active draft/pending match so another account signing in on the same device
@@ -358,6 +494,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         firebaseUser,
         backendUserId,
         profile,
+        accountDemographics,
+        entitlement,
+        setEntitlement,
+        detectedLocation,
+        refreshDetectedLocation,
         isReturningUser,
         loadingAuth,
         isFirebaseConfigured,
@@ -368,6 +509,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setPendingMatch,
         skippedIds,
         addSkippedId,
+        clearSkippedIds,
         cachedConnections,
         setCachedConnections,
         setProfileOptimistic,

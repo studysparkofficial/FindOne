@@ -3,8 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { AmbientCanvas } from '../components/AmbientCanvas';
 import { useAuth } from '../context/AuthContext';
-import { discoverMatch } from '../services/api';
-import type { MatchProfile } from '../types';
+import { ApiRequestError, discoverMatch, type DiscoverMatchResponse } from '../services/api';
 
 const STATUS_MESSAGES = [
   'Understanding your ambitions...',
@@ -18,7 +17,7 @@ export function MatchingPage() {
     useAuth();
   const [stageIndex, setStageIndex] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const inFlightRef = useRef<Promise<{ match: MatchProfile | null; hasMore: boolean }> | null>(null);
+  const inFlightRef = useRef<Promise<DiscoverMatchResponse> | null>(null);
 
   const latestArgsRef = useRef({
     onboardingDraft,
@@ -67,11 +66,27 @@ export function MatchingPage() {
         setStageIndex(2);
         navigate('/discover', {
           replace: true,
-          state: { initialMatch: result.match },
+          state: {
+            initialMatch: result.match,
+            initialMeta: {
+              matchSource: result.matchSource ?? null,
+              availableRealCount: result.availableRealCount ?? 0,
+              skippedRealCount: result.skippedRealCount ?? 0,
+              canTryAi: result.canTryAi ?? false,
+            },
+          },
         });
       } catch (err) {
         if (cancelled) return;
         inFlightRef.current = null;
+        if (err instanceof ApiRequestError && err.code === 'PLUS_REQUIRED') {
+          setPendingMatch(null);
+          navigate('/discover', {
+            replace: true,
+            state: { initialMatch: null },
+          });
+          return;
+        }
         const raw = err instanceof Error ? err.message : '';
         if (/RESOURCE_EXHAUSTED|quota|rate.?limit|429|generativelanguage|openai|api key/i.test(raw)) {
           setPendingMatch(null);

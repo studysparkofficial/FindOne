@@ -37,6 +37,10 @@ const envSchema = z.object({
   GCS_BUCKET: z.string().optional().default(''),
   GCS_PUBLIC_BASE_URL: z.string().optional().default(''),
 
+  RAZORPAY_KEY_ID: z.string().optional().default(''),
+  RAZORPAY_KEY_SECRET: z.string().optional().default(''),
+  RAZORPAY_WEBHOOK_SECRET: z.string().optional().default(''),
+
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(900000),
   RATE_LIMIT_MAX_REQUESTS: z.coerce.number().default(120),
 });

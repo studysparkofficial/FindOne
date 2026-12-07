@@ -16,6 +16,8 @@
     "typecheck": "npm --prefix backend run typecheck && npm --prefix frontend run typecheck"
   },
   "dependencies": {
-    "@google/genai": "^3.7.0"
+    "@google/genai": "^3.7.0",
+    "@types/geoip-lite": "^1.4.4",
+    "geoip-lite": "^2.0.3"
   }
 }

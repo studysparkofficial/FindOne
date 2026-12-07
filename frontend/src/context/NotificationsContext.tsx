@@ -8,9 +8,18 @@ import React, {
   useState,
 } from 'react';
 import { collection, doc, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
-import { fetchConnections } from '../services/api';
+import {
+  fetchConnections,
+  fetchNotifications,
+  markAllNotificationsRead as apiMarkAllNotificationsRead,
+  markNotificationRead as apiMarkNotificationRead,
+} from '../services/api';
 import { firestore } from '../services/firebase';
+import type { AppNotification } from '../types';
 import { useAuth } from './AuthContext';
+
+const SOUND_ENABLED_KEY = 'findone_sound_enabled';
+const BROWSER_PUSH_KEY = 'findone_browser_push_enabled';
 
 export interface IncomingMessageToast {
   id: string;
@@ -29,6 +38,16 @@ interface NotificationsContextValue {
   conversationPreviews: Record<string, ConversationPreviewMeta>;
   totalUnreadMessages: number;
   incomingRequestsCount: number;
+  notifications: AppNotification[];
+  unreadNotificationsCount: number;
+  markActivityRead: (id: string) => Promise<void>;
+  markAllActivityRead: () => Promise<void>;
+  soundEnabled: boolean;
+  setSoundEnabled: (enabled: boolean) => void;
+  browserPushEnabled: boolean;
+  setBrowserPushEnabled: (enabled: boolean) => void;
+  browserPushPermission: NotificationPermission | 'unsupported';
+  requestBrowserPushPermission: () => Promise<NotificationPermission | 'unsupported'>;
   activeConversationId: string | null;
   setActiveConversationId: (convId: string | null) => void;
   toast: IncomingMessageToast | null;
@@ -39,6 +58,78 @@ interface NotificationsContextValue {
 
 const NotificationsContext = createContext<NotificationsContextValue | undefined>(undefined);
 
+function readBoolStorage(key: string, fallback: boolean): boolean {
+  try {
+    if (typeof window === 'undefined') return fallback;
+    const raw = window.localStorage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function playNotificationChime(): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+
+    const playTone = (freq: number, startOffset: number, duration: number, gainPeak: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.0001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(gainPeak, now + startOffset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + duration + 0.02);
+    };
+
+    playTone(587.33, 0, 0.14, 0.055);
+    playTone(880, 0.09, 0.2, 0.045);
+
+    window.setTimeout(() => {
+      void ctx.close().catch(() => undefined);
+    }, 500);
+  } catch {
+    // Audio playback blocked by browser autoplay policy or unsupported
+  }
+}
+
+function showBrowserPushNotification(title: string, body: string, tag: string): void {
+  try {
+    if (
+      typeof window === 'undefined' ||
+      typeof Notification === 'undefined' ||
+      Notification.permission !== 'granted' ||
+      !document.hidden
+    ) {
+      return;
+    }
+    const n = new Notification(title, {
+      body,
+      icon: '/favicon.ico',
+      tag,
+    });
+    n.onclick = () => {
+      window.focus();
+      n.close();
+    };
+  } catch {
+    // Notification blocked or unsupported
+  }
+}
+
 export function NotificationsProvider({ children }: { children: React.ReactNode }) {
   const { firebaseUser, setCachedConnections } = useAuth();
   const [unreadByConversation, setUnreadByConversation] = useState<Record<string, number>>({});
@@ -46,11 +137,81 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     Record<string, ConversationPreviewMeta>
   >({});
   const [incomingRequestsCount, setIncomingRequestsCount] = useState(0);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [toast, setToast] = useState<IncomingMessageToast | null>(null);
 
+  const [soundEnabled, setSoundEnabledState] = useState<boolean>(() =>
+    readBoolStorage(SOUND_ENABLED_KEY, true),
+  );
+  const [browserPushEnabled, setBrowserPushEnabledState] = useState<boolean>(() =>
+    readBoolStorage(BROWSER_PUSH_KEY, false),
+  );
+  const [browserPushPermission, setBrowserPushPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() =>
+    typeof window !== 'undefined' && typeof Notification !== 'undefined'
+      ? Notification.permission
+      : 'unsupported',
+  );
+
+  const soundEnabledRef = useRef(soundEnabled);
+  const browserPushEnabledRef = useRef(browserPushEnabled);
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+  useEffect(() => {
+    browserPushEnabledRef.current = browserPushEnabled;
+  }, [browserPushEnabled]);
+
+  const setSoundEnabled = useCallback((enabled: boolean) => {
+    setSoundEnabledState(enabled);
+    soundEnabledRef.current = enabled;
+    try {
+      window.localStorage.setItem(SOUND_ENABLED_KEY, String(enabled));
+    } catch {
+      // Ignore storage quota
+    }
+    if (enabled) {
+      playNotificationChime();
+    }
+  }, []);
+
+  const setBrowserPushEnabled = useCallback((enabled: boolean) => {
+    setBrowserPushEnabledState(enabled);
+    browserPushEnabledRef.current = enabled;
+    try {
+      window.localStorage.setItem(BROWSER_PUSH_KEY, String(enabled));
+    } catch {
+      // Ignore storage quota
+    }
+  }, []);
+
+  const requestBrowserPushPermission = useCallback(async (): Promise<
+    NotificationPermission | 'unsupported'
+  > => {
+    if (typeof window === 'undefined' || typeof Notification === 'undefined') {
+      setBrowserPushPermission('unsupported');
+      return 'unsupported';
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      setBrowserPushPermission(perm);
+      if (perm === 'granted') {
+        setBrowserPushEnabled(true);
+      } else {
+        setBrowserPushEnabled(false);
+      }
+      return perm;
+    } catch {
+      return browserPushPermission;
+    }
+  }, [browserPushPermission, setBrowserPushEnabled]);
+
   const prevUnreadRef = useRef<Record<string, number>>({});
   const prevTimestampRef = useRef<Record<string, number>>({});
+  const seenActivityIdsRef = useRef<Set<string>>(new Set());
+  const activityInitializedRef = useRef(false);
   const initializedRef = useRef(false);
   const activeConvRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -92,15 +253,66 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     [firebaseUser],
   );
 
+  const markActivityRead = useCallback(async (id: string) => {
+    setNotifications((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, isRead: true } : item)),
+    );
+    try {
+      await apiMarkNotificationRead(id);
+    } catch {
+      // Ignore transient errors
+    }
+  }, []);
+
+  const markAllActivityRead = useCallback(async () => {
+    setNotifications((prev) => prev.map((item) => ({ ...item, isRead: true })));
+    try {
+      await apiMarkAllNotificationsRead();
+    } catch {
+      // Ignore transient errors
+    }
+  }, []);
+
   const refreshConnectionsCount = useCallback(async () => {
     if (!firebaseUser) {
       setIncomingRequestsCount(0);
+      setNotifications([]);
+      seenActivityIdsRef.current.clear();
+      activityInitializedRef.current = false;
       return;
     }
     try {
-      const data = await fetchConnections();
-      setIncomingRequestsCount(data.incoming.length);
-      setCachedConnections(data);
+      const [connData, notifData] = await Promise.all([
+        fetchConnections(),
+        fetchNotifications().catch(() => null),
+      ]);
+      setIncomingRequestsCount(connData.incoming.length);
+      setCachedConnections(connData);
+
+      if (notifData) {
+        if (activityInitializedRef.current) {
+          const freshUnread = notifData.filter(
+            (n) => !n.isRead && !seenActivityIdsRef.current.has(n.id),
+          );
+          if (freshUnread.length > 0) {
+            if (soundEnabledRef.current) {
+              playNotificationChime();
+            }
+            if (browserPushEnabledRef.current) {
+              showBrowserPushNotification(
+                freshUnread[0].title,
+                freshUnread[0].body,
+                `activity-${freshUnread[0].id}`,
+              );
+            }
+          }
+        }
+        for (const n of notifData) {
+          seenActivityIdsRef.current.add(n.id);
+        }
+        activityInitializedRef.current = true;
+        setNotifications(notifData);
+      }
     } catch {
       // Ignore transient network errors
     }
@@ -111,6 +323,9 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       setUnreadByConversation({});
       setConversationPreviews({});
       setIncomingRequestsCount(0);
+      setNotifications([]);
+      seenActivityIdsRef.current.clear();
+      activityInitializedRef.current = false;
       setToast(null);
       prevUnreadRef.current = {};
       prevTimestampRef.current = {};
@@ -149,7 +364,11 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
           const convId = d.id;
           const counts = (data.unreadCounts ?? {}) as Record<string, number>;
           const myUnread = Math.max(0, Number(counts[firebaseUser.uid] ?? 0));
-          const tsMs = data.lastMessageAt?.toMillis ? data.lastMessageAt.toMillis() : 0;
+          const tsMs = data.lastMessageAt?.toMillis
+            ? data.lastMessageAt.toMillis()
+            : d.metadata.hasPendingWrites
+              ? Date.now()
+              : 0;
           const lastMsg = typeof data.lastMessage === 'string' ? data.lastMessage : null;
 
           // If user is currently viewing this conversation, clear unread automatically
@@ -186,12 +405,20 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
             const otherUid = participantUids.find((uid) => uid !== firebaseUser.uid);
             const senderName =
               (otherUid && profiles[otherUid]?.displayName) || 'New connection';
+            const previewText = lastMsg || 'Sent you a message';
+
             showToast({
               id: `${convId}-${Date.now()}`,
               conversationId: convId,
               senderName,
-              previewText: lastMsg || 'Sent you a message',
+              previewText,
             });
+            if (soundEnabledRef.current) {
+              playNotificationChime();
+            }
+            if (browserPushEnabledRef.current) {
+              showBrowserPushNotification(senderName, previewText, convId);
+            }
           }
 
           prevUnreadRef.current[convId] = nextUnread[convId];
@@ -215,12 +442,18 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     [unreadByConversation],
   );
 
+  const unreadNotificationsCount = useMemo(
+    () => notifications.filter((n) => !n.isRead).length,
+    [notifications],
+  );
+
   // Sync browser tab title like WhatsApp / Telegram
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const baseTitle = 'FindOne — AI-Powered Human Connection';
-    document.title = totalUnreadMessages > 0 ? `(${totalUnreadMessages}) ${baseTitle}` : baseTitle;
-  }, [totalUnreadMessages]);
+    const totalAlerts = totalUnreadMessages + unreadNotificationsCount;
+    document.title = totalAlerts > 0 ? `(${totalAlerts}) ${baseTitle}` : baseTitle;
+  }, [totalUnreadMessages, unreadNotificationsCount]);
 
   return (
     <NotificationsContext.Provider
@@ -229,6 +462,16 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
         conversationPreviews,
         totalUnreadMessages,
         incomingRequestsCount,
+        notifications,
+        unreadNotificationsCount,
+        markActivityRead,
+        markAllActivityRead,
+        soundEnabled,
+        setSoundEnabled,
+        browserPushEnabled,
+        setBrowserPushEnabled,
+        browserPushPermission,
+        requestBrowserPushPermission,
         activeConversationId,
         setActiveConversationId,
         toast,

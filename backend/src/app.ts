@@ -6,8 +6,10 @@ import express from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import { env } from './config/env.js';
+import { billingRouter } from './routes/billing.js';
 import { connectionsRouter } from './routes/connections.js';
 import { healthRouter } from './routes/health.js';
+import { locationRouter } from './routes/location.js';
 import { matchRouter } from './routes/match.js';
 import { mediaRouter } from './routes/media.js';
 import { profileRouter } from './routes/profile.js';
@@ -45,6 +47,7 @@ export function createApp() {
       credentials: true,
     }),
   );
+  app.use('/api/billing/webhook', express.raw({ type: 'application/json', limit: '256kb' }));
   app.use(express.json({ limit: '1mb' }));
 
   const apiLimiter = rateLimit({
@@ -53,7 +56,7 @@ export function createApp() {
     standardHeaders: true,
     legacyHeaders: false,
     skip: (req) =>
-      (req.method === 'GET' &&
+      ((req.method === 'GET' || req.method === 'HEAD') &&
         (req.path.startsWith('/media/files/') ||
           req.path.startsWith('/media/gcs/') ||
           req.path.startsWith('/media/persona/'))) ||
@@ -78,6 +81,8 @@ export function createApp() {
   app.use('/api/connections', connectionsRouter);
   app.use('/api/safety', safetyRouter);
   app.use('/api/media', mediaRouter);
+  app.use('/api/location', locationRouter);
+  app.use('/api/billing', billingRouter);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Not found' });

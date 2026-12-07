@@ -11,8 +11,11 @@ CREATE TABLE IF NOT EXISTS users (
   firebase_uid VARCHAR(128) NOT NULL UNIQUE,
   email VARCHAR(320),
   email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  age INT CHECK (age IS NULL OR (age >= 13 AND age <= 120)),
   age_group VARCHAR(24) NOT NULL DEFAULT 'adult_18_plus'
     CHECK (age_group IN ('minor_13_17', 'adult_18_plus', 'unspecified')),
+  gender VARCHAR(24) NOT NULL DEFAULT 'unspecified'
+    CHECK (gender IN ('female', 'male', 'non_binary', 'prefer_not_to_say', 'unspecified')),
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -27,6 +30,11 @@ CREATE TABLE IF NOT EXISTS profiles (
   avatar_url TEXT,
   avatar_type VARCHAR(16) NOT NULL DEFAULT 'generated'
     CHECK (avatar_type IN ('uploaded', 'generated')),
+  age INT CHECK (age IS NULL OR (age >= 13 AND age <= 120)),
+  gender VARCHAR(24) NOT NULL DEFAULT 'unspecified'
+    CHECK (gender IN ('female', 'male', 'non_binary', 'prefer_not_to_say', 'unspecified')),
+  role_status VARCHAR(24) NOT NULL DEFAULT 'unspecified'
+    CHECK (role_status IN ('student', 'worker', 'founder', 'freelancer', 'unspecified')),
   goals_text TEXT NOT NULL,
   experience_text TEXT DEFAULT '',
   interests TEXT[] NOT NULL DEFAULT '{}',
@@ -36,6 +44,7 @@ CREATE TABLE IF NOT EXISTS profiles (
   availability VARCHAR(24) NOT NULL DEFAULT 'unspecified'
     CHECK (availability IN ('flexible', 'weekdays', 'weekends', 'evenings', 'unspecified')),
   preferred_language VARCHAR(16) NOT NULL DEFAULT 'en',
+  profile_prompts JSONB NOT NULL DEFAULT '[]'::jsonb,
   is_discoverable BOOLEAN NOT NULL DEFAULT FALSE,
   consent_discoverable BOOLEAN NOT NULL DEFAULT FALSE,
   consent_ai_matching BOOLEAN NOT NULL DEFAULT FALSE,
@@ -124,6 +133,18 @@ CREATE TABLE IF NOT EXISTS notifications (
 CREATE INDEX IF NOT EXISTS idx_notifications_user_unread
   ON notifications (user_id, is_read, created_at DESC);
 
+-- Shared Weekly Accountability Goals inside conversations
+CREATE TABLE IF NOT EXISTS conversation_goals (
+  conversation_id VARCHAR(255) PRIMARY KEY,
+  title VARCHAR(160) NOT NULL,
+  status VARCHAR(24) NOT NULL DEFAULT 'in_progress'
+    CHECK (status IN ('in_progress', 'on_track', 'completed')),
+  created_by_uid VARCHAR(128) NOT NULL,
+  last_checkin_by_uid VARCHAR(128),
+  last_checkin_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- AI Persona Profiles & Exposure History (prevents repeating the same persona to a user)
 CREATE TABLE IF NOT EXISTS ai_personas (
   user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -137,6 +158,7 @@ CREATE TABLE IF NOT EXISTS ai_personas (
   goals_text TEXT NOT NULL DEFAULT '',
   experience_text TEXT NOT NULL DEFAULT '',
   interests TEXT[] NOT NULL DEFAULT '{}',
+  profile_prompts JSONB NOT NULL DEFAULT '[]'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

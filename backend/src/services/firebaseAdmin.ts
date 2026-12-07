@@ -100,6 +100,9 @@ export interface StoredAiPersonaMetadata {
   firebaseUid: string;
   displayName: string;
   age: number;
+  gender?: string;
+  country?: string;
+  state?: string;
   city: string;
   universityOrCenter: string;
   neighborhood: string;
@@ -107,6 +110,12 @@ export interface StoredAiPersonaMetadata {
   goalsText: string;
   experienceText: string;
   interests: string[];
+  profilePrompts?: Array<{ question: string; answer: string }>;
+  preferredLanguage?: string;
+  languageMode?: 'native_primary' | 'bilingual_mix' | 'local_english';
+  replyCadence?: 'fast' | 'balanced' | 'delayed' | 'very_late';
+  personalityStyle?: string;
+  timezoneOffsetMinutes?: number;
 }
 
 export async function saveAiPersonaOnConversation(
@@ -133,6 +142,7 @@ export interface ConversationMessageSummary {
 export async function readConversationForAi(conversationId: string): Promise<{
   participantUids: string[];
   aiPersona: StoredAiPersonaMetadata | null;
+  sharedGoal: { title: string; status: string } | null;
   unreadCounts: Record<string, number>;
   messages: ConversationMessageSummary[];
 } | null> {
@@ -147,9 +157,17 @@ export async function readConversationForAi(conversationId: string): Promise<{
 
   if (!convSnap.exists) return null;
   const data = convSnap.data() ?? {};
+  const rawGoal = data.sharedGoal as { title?: unknown; status?: unknown } | null | undefined;
   return {
     participantUids: Array.isArray(data.participantUids) ? data.participantUids : [],
     aiPersona: (data.aiPersona as StoredAiPersonaMetadata | undefined) ?? null,
+    sharedGoal:
+      rawGoal && typeof rawGoal.title === 'string' && rawGoal.title.trim()
+        ? {
+            title: rawGoal.title.trim(),
+            status: typeof rawGoal.status === 'string' ? rawGoal.status : 'in_progress',
+          }
+        : null,
     unreadCounts: (data.unreadCounts as Record<string, number> | undefined) ?? {},
     messages: msgsSnap.docs.map((d) => {
       const md = d.data();
@@ -281,5 +299,84 @@ export async function postAiMessageToConversation(params: {
     [`typing.${params.aiUid}`]: false,
     [`unreadCounts.${params.humanUid}`]: admin.firestore.FieldValue.increment(1),
     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+}
+
+export async function saveSharedGoalOnConversation(
+  conversationId: string,
+  goal: {
+    title: string;
+    status: string;
+    createdByUid: string;
+    lastCheckinByUid: string | null;
+    lastCheckinAt: string | null;
+    updatedAt: string;
+  } | null,
+): Promise<void> {
+  const sdk = ensureFirebaseAdmin();
+  if (!sdk) return;
+  const convRef = sdk.firestore().collection('conversations').doc(conversationId);
+  await convRef
+    .set(
+      {
+        sharedGoal: goal,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    )
+    .catch(() => undefined);
+}
+
+export async function toggleMessageReactionOnConversation(params: {
+  conversationId: string;
+  messageId: string;
+  userUid: string;
+  emoji: string;
+}): Promise<Record<string, string[]>> {
+  const sdk = ensureFirebaseAdmin();
+  if (!sdk) {
+    return {};
+  }
+  const db = sdk.firestore();
+  const convRef = db.collection('conversations').doc(params.conversationId);
+  const msgRef = convRef.collection('messages').doc(params.messageId);
+
+  return db.runTransaction(async (tx) => {
+    const [convSnap, msgSnap] = await Promise.all([tx.get(convRef), tx.get(msgRef)]);
+    if (!convSnap.exists || !msgSnap.exists) {
+      throw new Error('Message not found');
+    }
+    const convData = convSnap.data() ?? {};
+    const participants = Array.isArray(convData.participantUids) ? convData.participantUids : [];
+    if (!participants.includes(params.userUid)) {
+      throw new Error('Not authorized to react in this conversation');
+    }
+
+    const msgData = msgSnap.data() ?? {};
+    const rawReactions = (msgData.reactions as Record<string, unknown> | undefined) ?? {};
+    const nextReactions: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(rawReactions)) {
+      if (Array.isArray(v)) {
+        const cleanUids = v.filter((uid): uid is string => typeof uid === 'string');
+        if (cleanUids.length > 0) {
+          nextReactions[k] = cleanUids;
+        }
+      }
+    }
+
+    const existingForEmoji = nextReactions[params.emoji] ?? [];
+    if (existingForEmoji.includes(params.userUid)) {
+      const remaining = existingForEmoji.filter((uid) => uid !== params.userUid);
+      if (remaining.length > 0) {
+        nextReactions[params.emoji] = remaining;
+      } else {
+        delete nextReactions[params.emoji];
+      }
+    } else {
+      nextReactions[params.emoji] = [...existingForEmoji, params.userUid];
+    }
+
+    tx.update(msgRef, { reactions: nextReactions });
+    return nextReactions;
   });
 }
