@@ -36,7 +36,7 @@ For local UI development, run `npm --prefix frontend run dev`. Vite uses sample 
    ```bash
    npm run dev
    ```
-4. Run tests & builds:
+4. Make sure `ffmpeg` and `ffprobe` are on your PATH for video processing and the media tests. Use an FFmpeg build with libx264 and libx265. Then run the tests and builds.
    ```bash
    npm test
    npm run build
