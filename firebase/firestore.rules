@@ -20,7 +20,16 @@ service cloud.firestore {
       allow update: if isParticipant(resource.data)
         && request.resource.data.participantUids == resource.data.participantUids
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['lastMessage', 'lastMessageAt', 'typing', 'unreadCounts', 'updatedAt']);
+             .hasOnly(['lastMessage', 'lastMessageAt', 'typing', 'unreadCounts', 'updatedAt', 'blockedBy'])
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['blockedBy'])
+          || (
+            (resource.data.get('blockedBy', null) == null
+              && request.resource.data.blockedBy.keys().hasOnly([request.auth.uid]))
+            || (resource.data.get('blockedBy', null) != null
+              && request.resource.data.blockedBy.diff(resource.data.blockedBy).affectedKeys().hasOnly([request.auth.uid]))
+          )
+        );
       allow delete: if false;
 
       // Messages subcollection
@@ -34,10 +43,10 @@ service cloud.firestore {
           && request.resource.data.text is string
           && request.resource.data.text.size() <= 4000;
 
-        // Allow recipient to mark message as read
+        // Allow participants to update read state, reactions, or block-hidden flags
         allow update: if isSignedIn()
           && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy']);
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy', 'reactions', 'hiddenForUids']);
 
         allow delete: if false;
       }

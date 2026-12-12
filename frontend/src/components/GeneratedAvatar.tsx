@@ -47,7 +47,7 @@ export function GeneratedAvatar({
         alt={name}
         loading="lazy"
         onError={() => setImgFailed(true)}
-        className={`${sizeClass} rounded-full object-cover ring-2 ring-[#B9A4FA]/30 ${className}`}
+        className={`${sizeClass} rounded-full object-cover ring-2 ring-[#FF997C]/40 ${className}`}
       />
     );
   }
@@ -59,18 +59,18 @@ export function GeneratedAvatar({
   return (
     <div
       aria-label={name}
-      className={`${sizeClass} relative flex shrink-0 items-center justify-center overflow-hidden rounded-full font-semibold text-[#F4EFFF] ring-2 ring-[#B9A4FA]/30 ${className}`}
+      className={`${sizeClass} relative flex shrink-0 items-center justify-center overflow-hidden rounded-full font-semibold text-[#FFF7EA] ring-2 ring-[#FF997C]/40 ${className}`}
       style={{
-        background: `linear-gradient(${angle}deg, #1E1B3A 0%, #3E3175 55%, #7C5DFA 100%)`,
+        background: `linear-gradient(${angle}deg, #0D2620 0%, #924329 52%, #1C4B6E 100%)`,
       }}
     >
       <svg
         viewBox="0 0 80 80"
-        className="pointer-events-none absolute inset-0 h-full w-full opacity-35"
+        className="pointer-events-none absolute inset-0 h-full w-full opacity-40"
         aria-hidden="true"
       >
-        <circle cx={(h % 50) + 15} cy={((h >> 3) % 50) + 15} r="18" fill="#B9A4FA" fillOpacity="0.25" />
-        <circle cx={((h >> 6) % 50) + 15} cy={((h >> 9) % 50) + 15} r="10" fill="#F4EFFF" fillOpacity="0.25" />
+        <circle cx={(h % 50) + 15} cy={((h >> 3) % 50) + 15} r="18" fill="#FF997C" fillOpacity="0.25" />
+        <circle cx={((h >> 6) % 50) + 15} cy={((h >> 9) % 50) + 15} r="10" fill="#DED2C7" fillOpacity="0.3" />
       </svg>
       <span className="relative z-10 tracking-wide">{initial}</span>
     </div>

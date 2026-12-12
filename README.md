@@ -4,6 +4,19 @@
 
 FindOne is an AI-powered human connection platform that connects people who share similar ambitions, dreams, goals, interests, and passions.
 
+## Try the offline preview
+
+Run these commands from the repository root with Node.js 20 or newer.
+
+```sh
+npm install
+npm --prefix frontend run build:preview
+```
+
+Open `FindOne-Preview.html` in a browser. Choose a goal, complete the three setup steps, and open a practice chat to set a weekly goal and post a check-in. Profiles in this preview are fictional. Practice messages stay in the browser.
+
+For local UI development, run `npm --prefix frontend run dev`. Vite uses sample profiles when both Firebase and the API URL are unconfigured. The standard production build uses the backend. This version keeps the Plus checkout and billing routes disabled.
+
 ## Architecture Overview
 
 - **Frontend (`frontend/`)**: React 18, TypeScript, Vite, Tailwind CSS, Framer Motion, Firebase Auth & Firestore.

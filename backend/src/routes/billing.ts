@@ -9,7 +9,12 @@ import {
   recordPendingRazorpayOrder,
 } from '../db/repository.js';
 import { optionalAuth, requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
-import { PLUS_PLANS, computeUserEntitlement } from '../services/entitlements.js';
+import {
+  evaluatePromoCode,
+  PLUS_PLANS,
+  SEASONAL_WINTER_CAMPAIGN,
+  computeUserEntitlement,
+} from '../services/entitlements.js';
 import type { BillingPlanId } from '../types/domain.js';
 
 export const billingRouter = Router();
@@ -33,20 +38,45 @@ billingRouter.get('/status', optionalAuth, async (req: AuthenticatedRequest, res
   const entitlement = computeUserEntitlement(user);
   res.json({
     plans: Object.values(PLUS_PLANS),
+    seasonalOffer: SEASONAL_WINTER_CAMPAIGN,
     razorpayConfigured: isRazorpayConfigured(),
     razorpayKeyId: isRazorpayConfigured() ? env.RAZORPAY_KEY_ID.trim() : null,
     entitlement,
   });
 });
 
+const planIdSchema = z.enum(['plus_monthly', 'plus_quarterly', 'plus_annual']);
+const promoCodeSchema = z
+  .string()
+  .trim()
+  .max(32)
+  .regex(/^[a-zA-Z0-9_-]*$/, 'Promo code can only contain letters and numbers')
+  .optional();
+
+const previewPromoSchema = z.object({
+  planId: planIdSchema,
+  promoCode: promoCodeSchema.default(''),
+});
+
+billingRouter.post('/preview-promo', optionalAuth, (req, res) => {
+  const parsed = previewPromoSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid promo preview request.' });
+    return;
+  }
+  const evaluation = evaluatePromoCode(parsed.data.planId, parsed.data.promoCode);
+  res.json(evaluation);
+});
+
 const createOrderSchema = z.object({
-  planId: z.enum(['plus_monthly', 'plus_quarterly']),
+  planId: planIdSchema,
+  promoCode: promoCodeSchema,
 });
 
 billingRouter.post('/create-order', requireAuth, async (req: AuthenticatedRequest, res) => {
   const parsed = createOrderSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid subscription plan selected.' });
+    res.status(400).json({ error: 'Invalid subscription plan or promo code.' });
     return;
   }
 
@@ -61,6 +91,13 @@ billingRouter.post('/create-order', requireAuth, async (req: AuthenticatedReques
 
   const user = req.authUser!;
   const plan = PLUS_PLANS[parsed.data.planId];
+  const promoResult = evaluatePromoCode(plan.id, parsed.data.promoCode);
+  if (parsed.data.promoCode?.trim() && !promoResult.valid) {
+    res.status(400).json({ error: promoResult.message });
+    return;
+  }
+
+  const finalAmountPaise = promoResult.finalAmountPaise;
   const authToken = Buffer.from(
     `${env.RAZORPAY_KEY_ID.trim()}:${env.RAZORPAY_KEY_SECRET.trim()}`,
   ).toString('base64');
@@ -76,12 +113,14 @@ billingRouter.post('/create-order', requireAuth, async (req: AuthenticatedReques
         Authorization: `Basic ${authToken}`,
       },
       body: JSON.stringify({
-        amount: plan.amountPaise,
+        amount: finalAmountPaise,
         currency: 'INR',
         receipt,
         notes: {
           userId: user.id,
           planId: plan.id,
+          promoCode: promoResult.valid ? promoResult.code : '',
+          finalAmountPaise: String(finalAmountPaise),
         },
       }),
     });
@@ -110,6 +149,7 @@ billingRouter.post('/create-order', requireAuth, async (req: AuthenticatedReques
       currency: order.currency,
       keyId: env.RAZORPAY_KEY_ID.trim(),
       plan,
+      appliedPromo: promoResult.valid ? promoResult : null,
       prefill: {
         email: user.email ?? '',
       },
@@ -123,7 +163,7 @@ billingRouter.post('/create-order', requireAuth, async (req: AuthenticatedReques
 });
 
 const verifyPaymentSchema = z.object({
-  planId: z.enum(['plus_monthly', 'plus_quarterly']),
+  planId: planIdSchema,
   razorpay_order_id: z.string().min(4).max(128),
   razorpay_payment_id: z.string().min(4).max(128),
   razorpay_signature: z.string().min(16).max(256),
@@ -227,8 +267,13 @@ billingRouter.post('/webhook', async (req, res) => {
           ? await getUserById(userIdFromNotes)
           : await findUserByRazorpayOrderId(orderId);
         if (targetUser) {
+          const rawPlanId = entity?.notes?.planId;
           const planId: BillingPlanId =
-            entity?.notes?.planId === 'plus_quarterly' ? 'plus_quarterly' : 'plus_monthly';
+            rawPlanId === 'plus_annual'
+              ? 'plus_annual'
+              : rawPlanId === 'plus_quarterly'
+                ? 'plus_quarterly'
+                : 'plus_monthly';
           const plan = PLUS_PLANS[planId];
           const baseMs =
             targetUser.plusExpiresAt && new Date(targetUser.plusExpiresAt).getTime() > Date.now()

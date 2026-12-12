@@ -26,6 +26,8 @@ export interface IncomingMessageToast {
   conversationId: string;
   senderName: string;
   previewText: string;
+  badgeText?: string;
+  tone?: 'new' | 'blocked';
 }
 
 interface ConversationPreviewMeta {
@@ -51,6 +53,7 @@ interface NotificationsContextValue {
   activeConversationId: string | null;
   setActiveConversationId: (convId: string | null) => void;
   toast: IncomingMessageToast | null;
+  notifyToast: (payload: Omit<IncomingMessageToast, 'id'>) => void;
   dismissToast: () => void;
   clearConversationUnread: (convId: string) => void;
   refreshConnectionsCount: () => Promise<void>;
@@ -131,7 +134,7 @@ function showBrowserPushNotification(title: string, body: string, tag: string): 
 }
 
 export function NotificationsProvider({ children }: { children: React.ReactNode }) {
-  const { firebaseUser, setCachedConnections } = useAuth();
+  const { firebaseUser, cachedConnections, setCachedConnections } = useAuth();
   const [unreadByConversation, setUnreadByConversation] = useState<Record<string, number>>({});
   const [conversationPreviews, setConversationPreviews] = useState<
     Record<string, ConversationPreviewMeta>
@@ -215,6 +218,31 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
   const initializedRef = useRef(false);
   const activeConvRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const blockedConvIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const nextBlocked = new Set<string>();
+    for (const conn of cachedConnections.accepted) {
+      if (conn.blockedByMe && conn.conversationId) {
+        nextBlocked.add(conn.conversationId);
+      }
+    }
+    blockedConvIdsRef.current = nextBlocked;
+    if (nextBlocked.size > 0) {
+      setUnreadByConversation((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of nextBlocked) {
+          if (next[id]) {
+            next[id] = 0;
+            changed = true;
+          }
+          prevUnreadRef.current[id] = 0;
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [cachedConnections.accepted]);
 
   useEffect(() => {
     activeConvRef.current = activeConversationId;
@@ -229,6 +257,16 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       setToast(null);
     }, 6500);
   }, []);
+
+  const notifyToast = useCallback(
+    (payload: Omit<IncomingMessageToast, 'id'>) => {
+      showToast({
+        id: `${payload.conversationId}-${Date.now()}`,
+        ...payload,
+      });
+    },
+    [showToast],
+  );
 
   const dismissToast = useCallback(() => {
     setToast(null);
@@ -362,6 +400,20 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
         for (const d of snap.docs) {
           const data = d.data();
           const convId = d.id;
+          const blockedMap = (data.blockedBy ?? {}) as Record<string, unknown>;
+          const isConvBlockedByMe =
+            blockedConvIdsRef.current.has(convId) || Boolean(blockedMap[firebaseUser.uid]);
+
+          if (isConvBlockedByMe) {
+            nextUnread[convId] = 0;
+            nextPreviews[convId] = {
+              lastMessage: null,
+              lastMessageAtMs: prevTimestampRef.current[convId] ?? 0,
+            };
+            prevUnreadRef.current[convId] = 0;
+            continue;
+          }
+
           const counts = (data.unreadCounts ?? {}) as Record<string, number>;
           const myUnread = Math.max(0, Number(counts[firebaseUser.uid] ?? 0));
           const tsMs = data.lastMessageAt?.toMillis
@@ -450,7 +502,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
   // Sync browser tab title like WhatsApp / Telegram
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    const baseTitle = 'FindOne — AI-Powered Human Connection';
+    const baseTitle = 'FindOne — Meaningful Human Connection';
     const totalAlerts = totalUnreadMessages + unreadNotificationsCount;
     document.title = totalAlerts > 0 ? `(${totalAlerts}) ${baseTitle}` : baseTitle;
   }, [totalUnreadMessages, unreadNotificationsCount]);
@@ -475,6 +527,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
         activeConversationId,
         setActiveConversationId,
         toast,
+        notifyToast,
         dismissToast,
         clearConversationUnread,
         refreshConnectionsCount,

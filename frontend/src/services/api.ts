@@ -13,13 +13,15 @@ import type {
   OnboardingDraft,
   PlusPlanInfo,
   ProfilePrompt,
+  PromoEvaluationResult,
   QuickReactionEmoji,
   RoleStatus,
+  SeasonalOfferInfo,
   SharedWeeklyGoal,
   UserProfile,
   WeeklyGoalStatus,
 } from '../types';
-import { auth } from './firebase';
+import { previewMode, auth } from './firebase';
 
 function resolveApiBase(): string {
   const configured = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/$/, '');
@@ -256,6 +258,11 @@ export async function discoverMatch(params: {
   filters?: DiscoverFilters;
   includeAi?: boolean;
 }): Promise<DiscoverMatchResponse> {
+  if (previewMode && params.draft) {
+    const { sampleMatch } = await import('./sampleMatches');
+    const match = sampleMatch(params.draft, params.excludeUserIds ?? [], params.filters);
+    return {match,hasMore:!!match};
+  }
   const cleanFilters: DiscoverFilters | undefined = params.filters
     ? {
         ...(params.filters.gender ? { gender: params.filters.gender } : {}),
@@ -286,12 +293,12 @@ export async function discoverMatch(params: {
         commitmentLevel: params.draft.commitmentLevel,
         availability: params.draft.availability,
         ageGroup: params.draft.ageGroup,
-        excludeUserIds: params.excludeUserIds ?? [],
+        excludeUserIds: params.excludeUserIds?.slice(-200) ?? [],
         ...(params.includeAi ? { includeAi: true } : {}),
         ...(hasFilters ? { filters: cleanFilters } : {}),
       }
     : {
-        excludeUserIds: params.excludeUserIds ?? [],
+        excludeUserIds: params.excludeUserIds?.slice(-200) ?? [],
         ...(params.includeAi ? { includeAi: true } : {}),
         ...(hasFilters ? { filters: cleanFilters } : {}),
       };
@@ -303,6 +310,7 @@ export async function discoverMatch(params: {
 }
 
 export async function skipMatch(targetUserId: string): Promise<void> {
+  if (previewMode) return;
   await apiFetch('/match/skip', {
     method: 'POST',
     body: JSON.stringify({ targetUserId }),
@@ -310,6 +318,7 @@ export async function skipMatch(targetUserId: string): Promise<void> {
 }
 
 export async function resetSkippedMatches(): Promise<void> {
+  if (previewMode) return;
   await apiFetch('/match/reset-skipped', {
     method: 'POST',
   });
@@ -321,6 +330,7 @@ export async function detectMyLocation(): Promise<DetectedLocation> {
 
 export async function fetchBillingStatus(): Promise<{
   plans: PlusPlanInfo[];
+  seasonalOffer?: SeasonalOfferInfo;
   razorpayConfigured: boolean;
   razorpayKeyId: string | null;
   entitlement: EntitlementInfo;
@@ -328,18 +338,35 @@ export async function fetchBillingStatus(): Promise<{
   return apiFetch('/billing/status');
 }
 
-export async function createBillingOrder(planId: BillingPlanId): Promise<{
+export async function previewBillingPromo(
+  planId: BillingPlanId,
+  promoCode: string,
+): Promise<PromoEvaluationResult> {
+  return apiFetch('/billing/preview-promo', {
+    method: 'POST',
+    body: JSON.stringify({ planId, promoCode }),
+  });
+}
+
+export async function createBillingOrder(
+  planId: BillingPlanId,
+  promoCode?: string,
+): Promise<{
   configured: boolean;
   orderId: string;
   amount: number;
   currency: string;
   keyId: string;
   plan: PlusPlanInfo;
+  appliedPromo?: PromoEvaluationResult | null;
   prefill: { email: string };
 }> {
   return apiFetch('/billing/create-order', {
     method: 'POST',
-    body: JSON.stringify({ planId }),
+    body: JSON.stringify({
+      planId,
+      ...(promoCode?.trim() ? { promoCode: promoCode.trim().toUpperCase() } : {}),
+    }),
   });
 }
 
@@ -435,12 +462,16 @@ export interface MediaUploadProgress {
   totalChunks: number;
 }
 
-const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks
-const CHUNK_THRESHOLD_BYTES = 512 * 1024; // Use chunked upload for files > 512 KB
+const CHUNK_SIZE_BYTES = 750 * 1024; // 750 KB chunks (safe under 1 MB proxy limits)
+const CHUNK_THRESHOLD_BYTES = 256 * 1024; // Use chunked upload for files > 256 KB
 
 function resolveReturnedMediaUrl(publicUrl: string): string {
   if (publicUrl.startsWith('/') && /^https?:\/\//i.test(API_BASE)) {
-    return `${new URL(API_BASE).origin}${publicUrl}`;
+    const origin = new URL(API_BASE).origin;
+    if (typeof window !== 'undefined' && origin === window.location.origin) {
+      return publicUrl;
+    }
+    return `${origin}${publicUrl}`;
   }
   return publicUrl;
 }
@@ -483,6 +514,9 @@ function sendUploadWithProgress(
 function parseUploadResponse<T>(status: number, responseText: string, fallbackError: string): T {
   const isSuccess = status >= 200 && status < 300;
   if (/^\s*</.test(responseText)) {
+    if (status === 413) {
+      throw new Error('File chunk exceeded proxy upload limit (413). Please retry with a smaller file.');
+    }
     if (status === 403) {
       throw new Error(
         'Access was blocked or your preview session expired (403). Please refresh the page and try again.',
@@ -513,16 +547,27 @@ function parseUploadResponse<T>(status: number, responseText: string, fallbackEr
   return parsed as T;
 }
 
+function normalizeUploadMime(contentType: string): string {
+  const clean = contentType.split(';')[0].trim().toLowerCase();
+  if (clean === 'image/jpg' || clean === 'image/pjpeg') return 'image/jpeg';
+  if (clean === 'video/x-m4v') return 'video/mp4';
+  if (clean === 'audio/x-m4a' || clean === 'audio/m4a') return 'audio/mp4';
+  if (clean === 'audio/mp3') return 'audio/mpeg';
+  if (clean === 'audio/x-wav' || clean === 'audio/wave') return 'audio/wav';
+  return clean || 'application/octet-stream';
+}
+
 async function uploadMediaSingleShot(
   folder: 'avatars' | 'chat',
   blob: Blob,
   contentType: string,
   onProgress?: (progress: MediaUploadProgress) => void,
 ): Promise<string> {
+  const normalizedType = normalizeUploadMime(contentType);
   const url = `${API_BASE}/media/upload?folder=${folder}`;
   const runOnce = async (forceRefresh = false) => {
     const headers = await getAuthHeaders(forceRefresh);
-    headers['Content-Type'] = contentType;
+    headers['Content-Type'] = normalizedType;
     return sendUploadWithProgress(url, 'POST', headers, blob, 120_000, (loaded) => {
       const clampedLoaded = Math.min(blob.size, loaded);
       onProgress?.({
@@ -566,6 +611,7 @@ async function uploadMediaInChunks(
   contentType: string,
   onProgress?: (progress: MediaUploadProgress) => void,
 ): Promise<string> {
+  const normalizedType = normalizeUploadMime(contentType);
   const totalSize = blob.size;
   const provisionalTotalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE_BYTES));
 
@@ -573,7 +619,7 @@ async function uploadMediaInChunks(
     method: 'POST',
     body: JSON.stringify({
       folder,
-      contentType,
+      contentType: normalizedType,
       totalSize,
       totalChunks: provisionalTotalChunks,
     }),
@@ -703,10 +749,37 @@ export async function sendConnectionRequest(recipientId: string, introMessage: s
   });
 }
 
-export async function notifyConversationMessageSent(conversationId: string): Promise<void> {
-  await apiFetch(`/connections/conversations/${encodeURIComponent(conversationId)}/activity`, {
-    method: 'POST',
-  }).catch(() => undefined);
+export async function notifyConversationMessageSent(
+  conversationId: string,
+): Promise<{ blockedByOther?: boolean }> {
+  return apiFetch<{ ok?: boolean; blockedByOther?: boolean }>(
+    `/connections/conversations/${encodeURIComponent(conversationId)}/activity`,
+    {
+      method: 'POST',
+    },
+  ).catch(() => ({}));
+}
+
+export async function sendConversationMessage(
+  conversationId: string,
+  payload: {
+    text: string;
+    mediaUrl?: string | null;
+    mediaType?: 'image' | 'video' | 'audio' | 'pdf' | null;
+    mediaName?: string | null;
+    mediaMimeType?: string | null;
+    mediaSize?: number | null;
+    mediaDurationSec?: number | null;
+    replyTo?: { id: string; text: string; senderUid: string } | null;
+  },
+): Promise<{ id: string; blockedByOther?: boolean }> {
+  return apiFetch<{ id: string; blockedByOther?: boolean }>(
+    `/connections/conversations/${encodeURIComponent(conversationId)}/messages`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export async function acceptConnectionRequest(requestId: string) {

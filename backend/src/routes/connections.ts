@@ -4,6 +4,7 @@ import {
   createConnectionRequest,
   createNotification,
   deleteConversationGoal,
+  getBlockDirectionForPair,
   getConnectionRequestById,
   getConversationGoal,
   getProfileByUserId,
@@ -378,7 +379,8 @@ connectionsRouter.post('/conversations/:conversationId/activity', async (req: Au
     return;
   }
 
-  if (isAiPersonaUid(matchConn.otherUser.firebaseUid)) {
+  const blockDir = await getBlockDirectionForPair(userId, matchConn.otherUser.userId);
+  if (!blockDir.blockedByMe && !blockDir.blockedByOther && isAiPersonaUid(matchConn.otherUser.firebaseUid)) {
     await attachAiPersonaToConversation({
       conversationId,
       aiUserId: matchConn.otherUser.userId,
@@ -392,7 +394,7 @@ connectionsRouter.post('/conversations/:conversationId/activity', async (req: Au
     });
   }
 
-  res.json({ ok: true });
+  res.json({ ok: true, blockedByOther: blockDir.blockedByOther });
 });
 
 async function resolveAcceptedConversation(userId: string, conversationId: string) {
@@ -401,6 +403,110 @@ async function resolveAcceptedConversation(userId: string, conversationId: strin
     connections.find((c) => c.status === 'accepted' && c.conversationId === conversationId) ?? null
   );
 }
+
+export const safeMediaUrlSchema = z
+  .string()
+  .max(2048)
+  .refine(
+    (val) => /^\/api\/media\/(files|gcs|s3|persona)\//i.test(val) || /^https:\/\//i.test(val),
+    'Invalid media URL',
+  );
+
+export const sendMessageSchema = z.object({
+  text: z.string().max(4000).optional().default(''),
+  mediaUrl: safeMediaUrlSchema.nullable().optional(),
+  mediaType: z.enum(['image', 'video', 'audio', 'pdf']).nullable().optional(),
+  mediaName: z.string().max(260).nullable().optional(),
+  mediaMimeType: z.string().max(120).nullable().optional(),
+  mediaSize: z.number().int().nonnegative().nullable().optional(),
+  mediaDurationSec: z.number().nonnegative().max(600).nullable().optional(),
+  replyTo: z
+    .object({
+      id: z.string().max(128),
+      text: z.string().max(240),
+      senderUid: z.string().max(128),
+    })
+    .nullable()
+    .optional(),
+});
+
+connectionsRouter.post('/conversations/:conversationId/messages', async (req: AuthenticatedRequest, res) => {
+  const conversationId = String(req.params.conversationId || '').trim();
+  if (!conversationId) {
+    res.status(400).json({ error: 'Missing conversationId' });
+    return;
+  }
+
+  const parsed = sendMessageSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid message payload', details: parsed.error.flatten() });
+    return;
+  }
+
+  const cleanText = sanitizeText(parsed.data.text ?? '', 4000);
+  const hasMedia = Boolean(parsed.data.mediaUrl && parsed.data.mediaType);
+  if (!cleanText && !hasMedia) {
+    res.status(400).json({ error: 'Message text or media attachment is required' });
+    return;
+  }
+
+  const [matchConn, myProfile] = await Promise.all([
+    resolveAcceptedConversation(req.authUser!.id, conversationId),
+    getProfileByUserId(req.authUser!.id).catch(() => null),
+  ]);
+  if (!matchConn) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+
+  const blockDir = await getBlockDirectionForPair(req.authUser!.id, matchConn.otherUser.userId);
+  if (blockDir.blockedByMe) {
+    res.status(409).json({ error: 'Unblock this user to send messages.' });
+    return;
+  }
+
+  try {
+    const messageId = await postHumanMessageToConversation({
+      conversationId,
+      senderUid: req.authUser!.firebaseUid,
+      recipientUid: matchConn.otherUser.firebaseUid,
+      text: cleanText,
+      mediaUrl: hasMedia ? parsed.data.mediaUrl : null,
+      mediaType: hasMedia ? parsed.data.mediaType : null,
+      mediaName: parsed.data.mediaName ? sanitizeText(parsed.data.mediaName, 260) : null,
+      mediaMimeType: parsed.data.mediaMimeType ? sanitizeText(parsed.data.mediaMimeType, 120) : null,
+      mediaSize: parsed.data.mediaSize ?? null,
+      mediaDurationSec: parsed.data.mediaDurationSec ?? null,
+      replyTo: parsed.data.replyTo ?? null,
+      suppressRecipientNotification: blockDir.blockedByOther,
+    });
+
+    if (!messageId) {
+      res.status(503).json({ error: 'Messaging service is temporarily unavailable' });
+      return;
+    }
+
+    if (!blockDir.blockedByOther && isAiPersonaUid(matchConn.otherUser.firebaseUid)) {
+      await attachAiPersonaToConversation({
+        conversationId,
+        aiUserId: matchConn.otherUser.userId,
+        aiFirebaseUid: matchConn.otherUser.firebaseUid,
+      });
+      await scheduleAiChatReply({
+        conversationId,
+        aiUid: matchConn.otherUser.firebaseUid,
+        humanUid: req.authUser!.firebaseUid,
+        humanDisplayName: myProfile?.displayName ?? 'Friend',
+      });
+    }
+
+    res.status(201).json({ id: messageId, blockedByOther: blockDir.blockedByOther });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to deliver message',
+    });
+  }
+});
 
 const reactionSchema = z.object({
   emoji: z.enum(['❤️', '😂', '👍', '🔥']),
@@ -437,6 +543,13 @@ connectionsRouter.post(
         userUid: req.authUser!.firebaseUid,
         emoji: parsed.data.emoji,
       });
+      if (reactions === null) {
+        res.status(503).json({
+          error: 'Firebase Admin SDK is not configured',
+          code: 'FIREBASE_ADMIN_UNAVAILABLE',
+        });
+        return;
+      }
       res.json({ reactions });
     } catch (err) {
       res.status(400).json({

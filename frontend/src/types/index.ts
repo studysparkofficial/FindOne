@@ -6,7 +6,7 @@ export type Availability = 'flexible' | 'weekdays' | 'weekends' | 'evenings' | '
 export type AvatarType = 'uploaded' | 'generated';
 export type LocationVisibility = 'state_country' | 'country_only' | 'hidden';
 export type PlanTier = 'free' | 'plus';
-export type BillingPlanId = 'plus_monthly' | 'plus_quarterly';
+export type BillingPlanId = 'plus_monthly' | 'plus_quarterly' | 'plus_annual';
 
 export interface EntitlementInfo {
   planTier: PlanTier;
@@ -25,12 +25,36 @@ export interface PlusPlanInfo {
   id: BillingPlanId;
   name: string;
   tagline: string;
+  originalAmountInr?: number;
   amountInr: number;
   amountPaise: number;
+  discountPercent?: number;
   approxUsd: string;
   durationDays: number;
+  bonusDays?: number;
   badge: string | null;
   features: string[];
+}
+
+export interface SeasonalOfferInfo {
+  active: boolean;
+  id: string;
+  title: string;
+  subtitle: string;
+  endsAt: string;
+  featuredPromoCodes: Array<{ code: string; label: string }>;
+}
+
+export interface PromoEvaluationResult {
+  valid: boolean;
+  code: string;
+  discountPercent: number;
+  discountAmountInr: number;
+  discountAmountPaise: number;
+  finalAmountInr: number;
+  finalAmountPaise: number;
+  finalApproxUsd: string;
+  message: string;
 }
 
 export interface DetectedLocation {
@@ -220,6 +244,9 @@ export interface ConnectionItem {
   conversationId: string | null;
   createdAt: string;
   updatedAt: string;
+  blockedByMe?: boolean;
+  blockedByMeAt?: string | null;
+  blockedByOther?: boolean;
   sharedInterests?: string[];
   matchReason?: string;
   sharedGoal?: SharedWeeklyGoal | null;
@@ -280,6 +307,7 @@ export interface ChatMessage {
     senderUid: string;
   } | null;
   reactions?: Record<string, string[]>;
+  hiddenForUids?: string[];
   readBy?: string[];
   createdAt: number;
 }

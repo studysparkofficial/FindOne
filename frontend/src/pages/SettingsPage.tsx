@@ -1,6 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bell, Crown, LogOut, ShieldBan, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
+import {
+  arrayRemove,
+  collection,
+  deleteField,
+  doc,
+  getDocs,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { Bell, /* Crown, */ LogOut, ShieldBan, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { GeneratedAvatar } from '../components/GeneratedAvatar';
 import { useAuth } from '../context/AuthContext';
@@ -12,12 +24,20 @@ import {
   saveMyProfile,
   unblockUserAccount,
 } from '../services/api';
+import { firestore } from '../services/firebase';
 import type { BlockedUserItem, UserProfile } from '../types';
 
 export function SettingsPage() {
   const navigate = useNavigate();
-  const { firebaseUser, profile, entitlement, setProfileOptimistic, clearUserLocalCache, logout } =
-    useAuth();
+  const {
+    firebaseUser,
+    profile,
+    cachedConnections,
+    /* entitlement, */
+    setProfileOptimistic,
+    clearUserLocalCache,
+    logout,
+  } = useAuth();
   const {
     soundEnabled,
     setSoundEnabled,
@@ -25,6 +45,7 @@ export function SettingsPage() {
     setBrowserPushEnabled,
     browserPushPermission,
     requestBrowserPushPermission,
+    refreshConnectionsCount,
   } = useNotifications();
   const { theme, toggleTheme } = useTheme();
   const [deleting, setDeleting] = useState(false);
@@ -141,7 +162,30 @@ export function SettingsPage() {
     setError(null);
     try {
       await unblockUserAccount(userId);
+      const matchedConn = cachedConnections.accepted.find((c) => c.otherUser.userId === userId);
+      if (firestore && firebaseUser && matchedConn?.conversationId) {
+        const convId = matchedConn.conversationId;
+        await updateDoc(doc(firestore, 'conversations', convId), {
+          [`blockedBy.${firebaseUser.uid}`]: deleteField(),
+          updatedAt: serverTimestamp(),
+        }).catch(() => undefined);
+
+        const hiddenSnap = await getDocs(
+          query(
+            collection(firestore, 'conversations', convId, 'messages'),
+            where('hiddenForUids', 'array-contains', firebaseUser.uid),
+          ),
+        ).catch(() => null);
+        if (hiddenSnap && !hiddenSnap.empty) {
+          const batch = writeBatch(firestore);
+          for (const d of hiddenSnap.docs) {
+            batch.update(d.ref, { hiddenForUids: arrayRemove(firebaseUser.uid) });
+          }
+          await batch.commit().catch(() => undefined);
+        }
+      }
       setBlockedUsers((prev) => prev.filter((item) => item.userId !== userId));
+      void refreshConnectionsCount();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to unblock user right now');
     } finally {
@@ -164,36 +208,36 @@ export function SettingsPage() {
     }
   };
 
-  const switchTrackOff = 'bg-[#CFCBE0] dark:bg-white/20';
-  const switchTrackOn = 'bg-[#B9A4FA]';
-  const switchThumb = 'h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-150 dark:bg-[#10111A]';
+  const switchTrackOff = 'bg-[#C4D5E3] dark:bg-white/20';
+  const switchTrackOn = 'bg-[#924329] dark:bg-[#FF997C]';
+  const switchThumb = 'h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-150 dark:bg-[#151D29]';
 
   return (
     <AppShell>
       <div className="mx-auto max-w-2xl px-4 py-8 sm:px-6">
-        <h1 className="text-2xl font-semibold tracking-tight text-[#10111A] dark:text-[#F4EFFF]">
+        <h1 className="page-title">
           Settings &amp; Privacy
         </h1>
-        <p className="mt-1 text-sm text-[#5A5B70] dark:text-[#85869C]">
+        <p className="mt-1 text-sm text-[#595551] dark:text-[#C2C9D0]">
           You are always in control of your visibility, alerts, and data.
         </p>
 
         {error && (
-          <div className="mt-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-200">
+          <div className="mt-4 rounded-2xl border border-[#C94A5A]/35 bg-[#C94A5A]/12 p-4 text-xs text-rose-800 dark:text-rose-200">
             {error}
           </div>
         )}
 
         <div className="mt-7 space-y-5">
-          {/* Membership & Explorer Trial */}
-          <section className="glass-panel rounded-3xl border border-[#B9A4FA]/25 p-6">
+          {/* Membership & Explorer Trial temporarily commented out
+          <section className="glass-panel rounded-3xl border border-[#FF997C]/35 p-6">
             <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
               <div>
-                <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#7C5DFA] dark:text-[#B9A4FA]">
+                <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#A13B22] dark:text-[#FF997C]">
                   <Crown className="h-4 w-4" />
                   Membership &amp; Explorer Trial
                 </h2>
-                <p className="mt-1.5 text-sm font-medium text-[#10111A] dark:text-[#F4EFFF]">
+                <p className="mt-1.5 text-sm font-medium text-[#202527] dark:text-[#FFF7EA]">
                   {entitlement.isPlusActive
                     ? 'FindOne Plus Active'
                     : entitlement.isTrialActive
@@ -206,7 +250,7 @@ export function SettingsPage() {
                         }`
                       : 'Free Plan · Explorer Trial ended'}
                 </p>
-                <p className="mt-0.5 text-xs text-[#5A5B70] dark:text-[#85869C]">
+                <p className="mt-0.5 text-xs text-[#595551] dark:text-[#C2C9D0]">
                   {entitlement.isPlusActive && entitlement.plusExpiresAt
                     ? `Active through ${new Date(entitlement.plusExpiresAt).toLocaleDateString()}.`
                     : entitlement.isTrialActive
@@ -216,27 +260,28 @@ export function SettingsPage() {
               </div>
               <button
                 type="button"
-                onClick={() => navigate('/plus')}
-                className="min-h-[44px] shrink-0 whitespace-nowrap rounded-full bg-[#B9A4FA] px-5 text-xs font-semibold text-[#10111A] transition hover:bg-[#D5C9FC]"
+                onClick={() => navigate(entitlement.isPlusActive ? '/plus' : '/plus?promo=XMAS30')}
+                className="min-h-[44px] shrink-0 whitespace-nowrap rounded-full bg-[#D74729] px-5 text-xs font-semibold text-white shadow-sm transition hover:bg-[#BD3920]"
               >
-                {entitlement.isPlusActive ? 'Manage Plus' : 'Explore FindOne Plus'}
+                {entitlement.isPlusActive ? 'Manage Plus' : 'Winter Sale · Up to 55% Off'}
               </button>
             </div>
           </section>
+          */}
 
           {/* Privacy Controls */}
-          <section className="glass-panel space-y-4 rounded-3xl border border-black/10 p-6 dark:border-white/10">
-            <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
-              <ShieldCheck className="h-4 w-4 text-[#7C5DFA] dark:text-[#B9A4FA]" />
+          <section className="glass-panel space-y-4 rounded-3xl border border-[#924329]/15 p-6 dark:border-[#DED2C7]/14">
+            <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
+              <ShieldCheck className="h-4 w-4 text-[#924329] dark:text-[#7ED4B4]" />
               Discovery &amp; Privacy
             </h2>
 
             <div className="flex items-center justify-between gap-4">
               <div>
-                <p className="text-sm font-medium text-[#10111A] dark:text-[#F4EFFF]">
+                <p className="text-sm font-medium text-[#202527] dark:text-[#FFF7EA]">
                   Profile Discoverability
                 </p>
-                <p className="text-xs text-[#5A5B70] dark:text-[#85869C]">
+                <p className="text-xs text-[#595551] dark:text-[#C2C9D0]">
                   Pause discovery anytime without losing your connections or messages.
                 </p>
               </div>
@@ -260,18 +305,18 @@ export function SettingsPage() {
 
             <div className="flex items-center justify-between gap-4">
               <div>
-                <p className="text-sm font-medium text-[#10111A] dark:text-[#F4EFFF]">
-                  AI Semantic Matching
+                <p className="text-sm font-medium text-[#202527] dark:text-[#FFF7EA]">
+                  Smart Goal Matching
                 </p>
-                <p className="text-xs text-[#5A5B70] dark:text-[#85869C]">
-                  Generate semantic embeddings from your profile goals and interests for smarter matches.
+                <p className="text-xs text-[#595551] dark:text-[#C2C9D0]">
+                  Analyze your profile goals and interests automatically for smarter, more aligned matches.
                 </p>
               </div>
               <button
                 type="button"
                 disabled={!profile}
                 onClick={() => toggleSetting('consentAiMatching')}
-                aria-label="Toggle AI Semantic Matching"
+                aria-label="Toggle Smart Goal Matching"
                 className={`min-h-[34px] w-14 shrink-0 rounded-full p-1 transition ${
                   profile?.consentAiMatching ? switchTrackOn : switchTrackOff
                 }`}
@@ -287,10 +332,10 @@ export function SettingsPage() {
 
             <div className="flex items-center justify-between gap-4">
               <div>
-                <p className="text-sm font-medium text-[#10111A] dark:text-[#F4EFFF]">
+                <p className="text-sm font-medium text-[#202527] dark:text-[#FFF7EA]">
                   Show Online Status
                 </p>
-                <p className="text-xs text-[#5A5B70] dark:text-[#85869C]">
+                <p className="text-xs text-[#595551] dark:text-[#C2C9D0]">
                   Allow your connections to see when you are online in Messages.
                 </p>
               </div>
@@ -314,17 +359,17 @@ export function SettingsPage() {
 
             <div className="flex items-center justify-between gap-4">
               <div>
-                <p className="text-sm font-medium text-[#10111A] dark:text-[#F4EFFF]">
+                <p className="text-sm font-medium text-[#202527] dark:text-[#FFF7EA]">
                   Appearance
                 </p>
-                <p className="text-xs text-[#5A5B70] dark:text-[#85869C]">
-                  Current theme: {theme === 'dark' ? 'Midnight Dark' : 'Soft Light'}
+                <p className="text-xs text-[#595551] dark:text-[#C2C9D0]">
+                  Current theme: {theme === 'dark' ? 'Dusk' : 'Daylight'}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={toggleTheme}
-                className="min-h-[40px] rounded-full border border-black/15 px-4 text-xs font-medium text-[#10111A] dark:border-white/15 dark:text-[#F4EFFF]"
+                className="min-h-[40px] rounded-full border border-[#924329]/20 px-4 text-xs font-medium text-[#202527] transition hover:border-[#FF997C]/50 dark:border-[#DED2C7]/18 dark:text-[#FFF7EA]"
               >
                 Switch to {theme === 'dark' ? 'Light' : 'Dark'}
               </button>
@@ -332,18 +377,18 @@ export function SettingsPage() {
           </section>
 
           {/* Notifications & Alerts */}
-          <section className="glass-panel space-y-4 rounded-3xl border border-black/10 p-6 dark:border-white/10">
-            <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
-              <Bell className="h-4 w-4 text-[#7C5DFA] dark:text-[#B9A4FA]" />
+          <section className="glass-panel space-y-4 rounded-3xl border border-[#924329]/15 p-6 dark:border-[#DED2C7]/14">
+            <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
+              <Bell className="h-4 w-4 text-[#A13B22] dark:text-[#FF997C]" />
               Notifications &amp; Alerts
             </h2>
 
             <div className="flex items-center justify-between gap-4">
               <div>
-                <p className="text-sm font-medium text-[#10111A] dark:text-[#F4EFFF]">
+                <p className="text-sm font-medium text-[#202527] dark:text-[#FFF7EA]">
                   Message &amp; Activity Sound
                 </p>
-                <p className="text-xs text-[#5A5B70] dark:text-[#85869C]">
+                <p className="text-xs text-[#595551] dark:text-[#C2C9D0]">
                   Play a subtle chime when a new message or connection alert arrives.
                 </p>
               </div>
@@ -366,10 +411,10 @@ export function SettingsPage() {
 
             <div className="flex items-center justify-between gap-4">
               <div>
-                <p className="text-sm font-medium text-[#10111A] dark:text-[#F4EFFF]">
+                <p className="text-sm font-medium text-[#202527] dark:text-[#FFF7EA]">
                   Browser Tab Alerts
                 </p>
-                <p className="text-xs text-[#5A5B70] dark:text-[#85869C]">
+                <p className="text-xs text-[#595551] dark:text-[#C2C9D0]">
                   {browserPushPermission === 'unsupported'
                     ? 'Desktop notifications are not supported in this browser.'
                     : browserPushPermission === 'denied'
@@ -401,15 +446,15 @@ export function SettingsPage() {
           </section>
 
           {/* Blocked Users */}
-          <section className="glass-panel space-y-4 rounded-3xl border border-black/10 p-6 dark:border-white/10">
-            <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
-              <ShieldBan className="h-4 w-4 text-[#7C5DFA] dark:text-[#B9A4FA]" />
+          <section className="glass-panel space-y-4 rounded-3xl border border-[#924329]/15 p-6 dark:border-[#DED2C7]/14">
+            <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
+              <ShieldBan className="h-4 w-4 text-[#C94A5A] dark:text-[#E47280]" />
               Blocked Accounts ({blockedUsers.length})
             </h2>
             {loadingBlocked ? (
-              <p className="text-xs text-[#5A5B70] dark:text-[#85869C]">Loading blocked list...</p>
+              <p className="text-xs text-[#595551] dark:text-[#C2C9D0]">Loading blocked list...</p>
             ) : blockedUsers.length === 0 ? (
-              <p className="text-xs text-[#5A5B70] dark:text-[#85869C]">
+              <p className="text-xs text-[#595551] dark:text-[#C2C9D0]">
                 You haven&apos;t blocked anyone. Blocked users cannot see your profile or message you.
               </p>
             ) : (
@@ -417,7 +462,7 @@ export function SettingsPage() {
                 {blockedUsers.map((item) => (
                   <li
                     key={item.userId}
-                    className="flex items-center justify-between gap-3 rounded-2xl border border-black/10 bg-black/[0.03] p-3 dark:border-white/10 dark:bg-white/[0.03]"
+                    className="flex items-center justify-between gap-3 rounded-2xl border border-[#924329]/12 bg-[#FFFBF5]/65 p-3 dark:border-[#DED2C7]/12 dark:bg-white/[0.03]"
                   >
                     <div className="flex min-w-0 items-center gap-3">
                       <GeneratedAvatar
@@ -426,10 +471,10 @@ export function SettingsPage() {
                         size="sm"
                       />
                       <div className="min-w-0">
-                        <p className="truncate text-sm font-medium text-[#10111A] dark:text-[#F4EFFF]">
+                        <p className="truncate text-sm font-medium text-[#202527] dark:text-[#FFF7EA]">
                           {item.displayName}
                         </p>
-                        <p className="text-[11px] text-[#5A5B70] dark:text-[#85869C]">
+                        <p className="text-[11px] text-[#595551] dark:text-[#C2C9D0]">
                           Blocked on {new Date(item.blockedAt).toLocaleDateString()}
                         </p>
                       </div>
@@ -438,7 +483,7 @@ export function SettingsPage() {
                       type="button"
                       disabled={unblockingId === item.userId}
                       onClick={() => void handleUnblock(item.userId)}
-                      className="min-h-[38px] shrink-0 rounded-full border border-black/15 px-4 text-xs font-medium text-[#10111A] transition hover:border-[#B9A4FA] dark:border-white/15 dark:text-[#F4EFFF]"
+                      className="min-h-[38px] shrink-0 rounded-full border border-[#924329]/20 px-4 text-xs font-medium text-[#202527] transition hover:border-[#FF997C] dark:border-[#DED2C7]/18 dark:text-[#FFF7EA]"
                     >
                       {unblockingId === item.userId ? 'Unblocking...' : 'Unblock'}
                     </button>
@@ -448,47 +493,47 @@ export function SettingsPage() {
             )}
           </section>
 
-          {/* AI Transparency */}
-          <section className="glass-panel rounded-3xl border border-[#B9A4FA]/20 p-6">
-            <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#7C5DFA] dark:text-[#B9A4FA]">
+          {/* Matching Transparency */}
+          <section className="glass-panel rounded-3xl border border-[#FF997C]/30 p-6">
+            <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#A13B22] dark:text-[#FF997C]">
               <Sparkles className="h-4 w-4" />
-              How FindOne AI Uses Your Information
+              How FindOne Uses Your Information
             </h2>
-            <ul className="mt-3 space-y-2 text-xs leading-relaxed text-[#5A5B70] dark:text-[#85869C]">
+            <ul className="mt-3 space-y-2 text-xs leading-relaxed text-[#595551] dark:text-[#C2C9D0]">
               <li>
-                • Your goals, experience, interests, and connection preferences are converted into
-                semantic vector embeddings to find people with aligned ambitions.
+                • Your goals, experience, interests, and connection preferences are matched
+                thoughtfully to find people with aligned ambitions.
               </li>
               <li>
                 • Match explanations are generated strictly from information you and your match
                 explicitly shared — we never fabricate personal facts.
               </li>
               <li>
-                • Your private messages are never used for AI matching or training.
+                • Your private messages stay private and are never used for matching or training.
               </li>
             </ul>
           </section>
 
           {/* Session & Account Deletion */}
-          <section className="glass-panel space-y-4 rounded-3xl border border-black/10 p-6 dark:border-white/10">
+          <section className="glass-panel space-y-4 rounded-3xl border border-[#924329]/15 p-6 dark:border-[#DED2C7]/14">
             <button
               type="button"
               onClick={async () => {
                 await logout();
                 navigate('/');
               }}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-full border border-black/15 px-5 text-sm font-medium text-[#10111A] dark:border-white/15 dark:text-[#F4EFFF]"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-full border border-[#924329]/20 px-5 text-sm font-medium text-[#202527] transition hover:border-[#FF997C]/50 dark:border-[#DED2C7]/18 dark:text-[#FFF7EA]"
             >
               <LogOut className="h-4 w-4" />
               Sign Out
             </button>
 
-            <div className="border-t border-black/10 pt-4 dark:border-white/10">
+            <div className="border-t border-[#924329]/12 pt-4 dark:border-[#DED2C7]/12">
               {!confirmDelete ? (
                 <button
                   type="button"
                   onClick={() => setConfirmDelete(true)}
-                  className="inline-flex min-h-[44px] items-center gap-2 text-xs font-medium text-rose-600 hover:underline dark:text-rose-400"
+                  className="inline-flex min-h-[44px] items-center gap-2 text-xs font-medium text-[#C94A5A] hover:underline dark:text-[#E47280]"
                 >
                   <Trash2 className="h-4 w-4" />
                   Delete Account &amp; All Data
@@ -502,7 +547,7 @@ export function SettingsPage() {
                     <button
                       type="button"
                       onClick={() => setConfirmDelete(false)}
-                      className="min-h-[40px] rounded-full border border-black/15 px-4 text-xs text-[#10111A] dark:border-white/15 dark:text-[#F4EFFF]"
+                      className="min-h-[40px] rounded-full border border-[#924329]/20 px-4 text-xs text-[#202527] dark:border-[#DED2C7]/18 dark:text-[#FFF7EA]"
                     >
                       Cancel
                     </button>
@@ -510,7 +555,7 @@ export function SettingsPage() {
                       type="button"
                       disabled={deleting}
                       onClick={handleDeleteAccount}
-                      className="min-h-[40px] rounded-full bg-rose-500 px-4 text-xs font-semibold text-white"
+                      className="min-h-[40px] rounded-full bg-[#C94A5A] px-4 text-xs font-semibold text-white"
                     >
                       Confirm Permanent Deletion
                     </button>

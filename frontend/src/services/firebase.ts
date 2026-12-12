@@ -4,6 +4,7 @@ import {
   getAuth,
   GoogleAuthProvider,
   sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -55,6 +56,11 @@ export async function signInWithEmail(email: string, password: string) {
   return signInWithEmailAndPassword(auth, email, password);
 }
 
+export async function requestPasswordReset(email:string) {
+  if (!auth) throw new Error('Sign-in is unavailable right now.');
+  await sendPasswordResetEmail(auth,email.trim());
+}
+
 export async function resendVerificationEmail() {
   if (!auth?.currentUser) throw new Error('No signed-in user.');
   await sendEmailVerification(auth.currentUser);
@@ -64,3 +70,7 @@ export async function signOutUser() {
   if (!auth) return;
   await signOut(auth);
 }
+
+// A file preview or unconfigured local Vite session never contacts live services.
+export const previewMode = !isFirebaseConfigured && !import.meta.env.VITE_API_BASE_URL &&
+  (import.meta.env.VITE_PREVIEW === 'true' || import.meta.env.MODE === 'development');

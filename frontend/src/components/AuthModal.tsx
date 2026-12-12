@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import { saveRegistrationDetails } from '../services/api';
 import {
   isFirebaseConfigured,
+  requestPasswordReset,
   signInWithEmail,
   signInWithGoogle,
   signUpWithEmail,
@@ -76,10 +77,30 @@ export function AuthModal({
   const [gender, setGender] = useState<Gender>('unspecified');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [resetSent,setResetSent] = useState(false);
+  const resetPassword = async () => {
+    setError(null);
+    setResetSent(false);
+    if (!email.trim() || !email.includes('@')) {
+      setError('Enter your email address first.');
+      return;
+    }
+    setLoading(true);
+    try {
+      await requestPasswordReset(email);
+      setResetSent(true);
+    } catch (err) {
+      setError(formatFirebaseAuthError(err,'Could not send a reset link.'));
+    } finally {
+      setLoading(false);
+    }
+  };
   const [verificationSent, setVerificationSent] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
+      setResetSent(false);
+      setPassword('');
       setMode(initialMode);
       setError(null);
       setVerificationSent(false);
@@ -189,29 +210,30 @@ export function AuthModal({
       role="dialog"
       aria-modal="true"
       aria-label="Authentication"
+      onKeyDown={e=>{if(e.key==='Escape'&&!loading)onClose();}}
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 12 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
-        className="glass-panel relative my-auto w-full max-w-md rounded-3xl border border-[#B9A4FA]/20 p-7 shadow-glow-md"
+        className="glass-panel relative my-auto w-full max-w-md rounded-3xl border border-[#924329]/20 p-7 shadow-glow-md dark:border-[#DED2C7]/18"
       >
         <button
           type="button"
           onClick={onClose}
           aria-label="Close authentication modal"
-          className="absolute right-5 top-5 flex h-9 w-9 items-center justify-center rounded-full text-[#5A5B70] hover:bg-black/5 hover:text-[#10111A] dark:text-[#85869C] dark:hover:bg-white/10 dark:hover:text-[#F4EFFF]"
+          className="absolute right-5 top-5 flex h-9 w-9 items-center justify-center rounded-full text-[#595551] hover:bg-[#924329]/10 hover:text-[#202527] dark:text-[#C2C9D0] dark:hover:bg-white/10 dark:hover:text-[#FFF7EA]"
         >
           <X className="h-5 w-5" />
         </button>
 
         <div className="mb-6 text-center">
-          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#B9A4FA]/15 text-[#7C5DFA] dark:text-[#B9A4FA]">
+          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#FF997C]/18 text-[#A13B22] dark:text-[#FF997C]">
             <Sparkles className="h-5 w-5" />
           </div>
-          <h2 className="text-2xl font-semibold tracking-tight text-[#10111A] dark:text-[#F4EFFF]">
+          <h2 className="page-title">
             {headline}
           </h2>
-          <p className="mt-1.5 text-sm text-[#5A5B70] dark:text-[#85869C]">{subheadline}</p>
+          <p className="mt-1.5 text-sm text-[#595551] dark:text-[#C2C9D0]">{subheadline}</p>
         </div>
 
         {!isFirebaseConfigured && (
@@ -225,7 +247,7 @@ export function AuthModal({
         )}
 
         {error && (
-          <div className="mb-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+          <div className="mb-4 rounded-2xl border border-[#C94A5A]/35 bg-[#C94A5A]/12 px-4 py-3 text-xs text-rose-800 dark:text-rose-200">
             {error}
           </div>
         )}
@@ -240,7 +262,7 @@ export function AuthModal({
           type="button"
           disabled={loading || !isFirebaseConfigured}
           onClick={handleGoogle}
-          className="mb-4 flex min-h-[48px] w-full items-center justify-center gap-3 rounded-full border border-black/10 bg-[#F4EFFF] px-5 text-sm font-semibold text-[#10111A] transition hover:bg-white disabled:opacity-50"
+          className="mb-4 flex min-h-[48px] w-full items-center justify-center gap-3 rounded-full border border-[#924329]/15 bg-white px-5 text-sm font-semibold text-[#202527] shadow-sm transition hover:bg-[#FFF7EA] disabled:opacity-50"
         >
           <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
             <path
@@ -263,17 +285,17 @@ export function AuthModal({
           Continue with Google
         </button>
 
-        <div className="my-4 flex items-center gap-3 text-xs text-[#5A5B70] dark:text-[#85869C]">
-          <div className="h-px flex-1 bg-black/10 dark:bg-white/10" />
+        <div className="my-4 flex items-center gap-3 text-xs text-[#595551] dark:text-[#C2C9D0]">
+          <div className="h-px flex-1 bg-[#924329]/12 dark:bg-[#DED2C7]/15" />
           <span>or continue with email</span>
-          <div className="h-px flex-1 bg-black/10 dark:bg-white/10" />
+          <div className="h-px flex-1 bg-[#924329]/12 dark:bg-[#DED2C7]/15" />
         </div>
 
         <form onSubmit={handleEmailSubmit} className="space-y-3">
           {mode === 'signup' && (
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Age
                 </label>
                 <input
@@ -285,11 +307,11 @@ export function AuthModal({
                   onChange={(e) => setAgeInput(e.target.value)}
                   placeholder="e.g. 22"
                   aria-label="Age"
-                  className="min-h-[46px] w-full rounded-2xl border border-black/10 bg-black/5 px-4 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                  className="min-h-[46px] w-full rounded-2xl border border-[#924329]/15 bg-[#FFFBF5]/80 px-4 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Gender
                 </label>
                 <select
@@ -297,7 +319,7 @@ export function AuthModal({
                   value={gender === 'unspecified' ? '' : gender}
                   onChange={(e) => setGender((e.target.value as Gender) || 'unspecified')}
                   aria-label="Gender"
-                  className="min-h-[46px] w-full rounded-2xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="min-h-[46px] w-full rounded-2xl border border-[#924329]/15 bg-[#FFFBF5]/80 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="" disabled>
                     Select...
@@ -313,27 +335,35 @@ export function AuthModal({
 
           <input
             type="email"
+            autoComplete="email"
             required
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="you@example.com"
             aria-label="Email address"
-            className="min-h-[46px] w-full rounded-2xl border border-black/10 bg-black/5 px-4 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+            className="min-h-[46px] w-full rounded-2xl border border-[#924329]/15 bg-[#FFFBF5]/80 px-4 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]"
           />
           <input
             type="password"
+            autoComplete={mode==='signin'?'current-password':'new-password'}
             required
             minLength={6}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Password (6+ characters)"
             aria-label="Password"
-            className="min-h-[46px] w-full rounded-2xl border border-black/10 bg-black/5 px-4 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+            className="min-h-[46px] w-full rounded-2xl border border-[#924329]/15 bg-[#FFFBF5]/80 px-4 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]"
           />
+          {mode === 'signin' && isFirebaseConfigured && (
+            <div className="text-sm">
+              <button type="button" className="underline" onClick={resetPassword} disabled={loading}>Forgot password?</button>
+              {resetSent && <p role="status" className="mt-2">If this email is registered, check your inbox for a reset link.</p>}
+            </div>
+          )}
           <button
             type="submit"
             disabled={loading || !isFirebaseConfigured}
-            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full bg-[#B9A4FA] px-5 text-sm font-semibold text-[#10111A] transition hover:bg-[#D5C9FC] disabled:opacity-50"
+            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full bg-[#D74729] px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#BD3920] disabled:opacity-50"
           >
             <Mail className="h-4 w-4" />
             {loading
@@ -344,15 +374,16 @@ export function AuthModal({
           </button>
         </form>
 
-        <p className="mt-5 text-center text-xs text-[#5A5B70] dark:text-[#85869C]">
+        <p className="mt-5 text-center text-xs text-[#595551] dark:text-[#C2C9D0]">
           {mode === 'signup' ? 'Already have an account?' : 'New to FindOne?'}{' '}
           <button
             type="button"
             onClick={() => {
               setError(null);
+              setResetSent(false);
               setMode(mode === 'signup' ? 'signin' : 'signup');
             }}
-            className="font-medium text-[#7C5DFA] hover:underline dark:text-[#B9A4FA]"
+            className="font-medium text-[#924329] hover:underline dark:text-[#FF997C]"
           >
             {mode === 'signup' ? 'Sign in' : 'Create an account'}
           </button>

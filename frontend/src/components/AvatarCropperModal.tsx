@@ -84,22 +84,22 @@ export function AvatarCropperModal({ file, onCancel, onConfirm }: AvatarCropperM
       aria-modal="true"
       aria-label="Crop profile picture"
     >
-      <div className="glass-panel w-full max-w-sm rounded-3xl border border-[#B9A4FA]/20 p-6 shadow-2xl">
+      <div className="glass-panel w-full max-w-sm rounded-3xl border border-[#924329]/20 p-6 shadow-2xl dark:border-[#DED2C7]/18">
         <div className="mb-4 flex items-center justify-between">
-          <h3 className="text-lg font-semibold text-[#10111A] dark:text-[#F4EFFF]">
+          <h3 className="text-lg font-semibold text-[#202527] dark:text-[#FFF7EA]">
             Adjust your photo
           </h3>
           <button
             type="button"
             onClick={onCancel}
-            className="flex h-9 w-9 items-center justify-center rounded-full text-[#85869C] hover:bg-white/10"
+            className="flex h-9 w-9 items-center justify-center rounded-full text-[#595551] hover:bg-[#924329]/10 dark:text-[#C2C9D0] dark:hover:bg-white/10"
             aria-label="Close cropper"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <div className="relative mx-auto mb-5 h-64 w-64 overflow-hidden rounded-full border-2 border-[#B9A4FA]/40 bg-black/40">
+        <div className="relative mx-auto mb-5 h-64 w-64 overflow-hidden rounded-full border-2 border-[#FF997C]/50 bg-[#151D29]/60">
           <canvas
             ref={canvasRef}
             className="h-full w-full cursor-grab touch-none active:cursor-grabbing"
@@ -120,7 +120,7 @@ export function AvatarCropperModal({ file, onCancel, onConfirm }: AvatarCropperM
         </div>
 
         <div className="mb-6 flex items-center gap-3">
-          <ZoomOut className="h-4 w-4 text-[#85869C]" />
+          <ZoomOut className="h-4 w-4 text-[#595551] dark:text-[#C2C9D0]" />
           <input
             type="range"
             min="1"
@@ -129,16 +129,16 @@ export function AvatarCropperModal({ file, onCancel, onConfirm }: AvatarCropperM
             value={zoom}
             onChange={(e) => setZoom(parseFloat(e.target.value))}
             aria-label="Zoom"
-            className="h-1.5 flex-1 cursor-pointer accent-[#B9A4FA]"
+            className="h-1.5 flex-1 cursor-pointer accent-[#FF997C]"
           />
-          <ZoomIn className="h-4 w-4 text-[#85869C]" />
+          <ZoomIn className="h-4 w-4 text-[#595551] dark:text-[#C2C9D0]" />
         </div>
 
         <div className="flex gap-3">
           <button
             type="button"
             onClick={onCancel}
-            className="min-h-[44px] flex-1 rounded-full border border-white/15 px-4 text-sm font-medium text-[#85869C] hover:text-[#F4EFFF]"
+            className="min-h-[44px] flex-1 rounded-full border border-[#924329]/15 px-4 text-sm font-medium text-[#595551] hover:text-[#202527] dark:border-[#DED2C7]/18 dark:text-[#C2C9D0] dark:hover:text-[#FFF7EA]"
           >
             Cancel
           </button>
@@ -146,7 +146,7 @@ export function AvatarCropperModal({ file, onCancel, onConfirm }: AvatarCropperM
             type="button"
             disabled={saving}
             onClick={handleSave}
-            className="min-h-[44px] flex-1 rounded-full bg-[#B9A4FA] px-4 text-sm font-semibold text-[#10111A] transition hover:bg-[#D5C9FC] disabled:opacity-50"
+            className="min-h-[44px] flex-1 rounded-full bg-[#D74729] px-4 text-sm font-semibold text-white transition hover:bg-[#BD3920] disabled:opacity-50"
           >
             {saving ? 'Saving...' : 'Use Photo'}
           </button>

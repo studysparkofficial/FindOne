@@ -7,7 +7,7 @@ import {
   saveMyProfile,
   uploadImageWithPresignedUrl,
 } from '../services/api';
-import { auth, isFirebaseConfigured, signOutUser } from '../services/firebase';
+import { auth, previewMode, isFirebaseConfigured, signOutUser } from '../services/firebase';
 import {
   DEFAULT_ONBOARDING_DRAFT,
   type AgeGroup,
@@ -21,8 +21,8 @@ import {
 } from '../types';
 
 const DRAFT_STORAGE_KEY = 'findone_onboarding_draft';
-const PENDING_MATCH_KEY = 'findone_pending_match';
-const SKIPPED_IDS_KEY = 'findone_skipped_ids';
+const PENDING_MATCH_KEY = previewMode ? 'findone_sample_match' : 'findone_pending_match';
+const SKIPPED_IDS_KEY = previewMode ? 'findone_sample_skipped' : 'findone_skipped_ids';
 
 export interface CachedConnectionsState {
   incoming: ConnectionItem[];
@@ -50,12 +50,65 @@ export function loadLocalJson<T>(key: string, fallback: T): T {
   }
 }
 
-export function saveLocalJson(key: string, value: unknown): void {
+const MSG_CACHE_KEY_RE = /^findone_user_[^_]+_msgs_/;
+
+function evictLocalMessageCaches(keepKey?: string, maxToDelete = Infinity): number {
+  if (typeof window === 'undefined') return 0;
+  let removed = 0;
   try {
-    if (typeof window === 'undefined') return;
-    window.localStorage.setItem(key, JSON.stringify(value));
+    const keysToDelete: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && MSG_CACHE_KEY_RE.test(k) && k !== keepKey) {
+        keysToDelete.push(k);
+      }
+    }
+    for (const k of keysToDelete) {
+      if (removed >= maxToDelete) break;
+      window.localStorage.removeItem(k);
+      removed++;
+    }
   } catch {
-    // Ignore storage quota errors
+    // Ignore storage errors
+  }
+  return removed;
+}
+
+export function pruneLocalMessageCaches(maxConversations = 12, keepKey?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const msgKeys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && MSG_CACHE_KEY_RE.test(k) && k !== keepKey) {
+        msgKeys.push(k);
+      }
+    }
+    const excess = msgKeys.length - Math.max(0, maxConversations - (keepKey ? 1 : 0));
+    if (excess > 0) {
+      for (let i = 0; i < excess; i++) {
+        window.localStorage.removeItem(msgKeys[i]);
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function saveLocalJson(key: string, value: unknown): void {
+  if (typeof window === 'undefined') return;
+  const serialized = JSON.stringify(value);
+  try {
+    window.localStorage.setItem(key, serialized);
+  } catch {
+    // Evict cached chat transcripts first if browser localStorage quota is full, then retry once
+    if (evictLocalMessageCaches(key) > 0) {
+      try {
+        window.localStorage.setItem(key, serialized);
+      } catch {
+        // Still over quota; ignore gracefully
+      }
+    }
   }
 }
 
@@ -181,7 +234,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     useState<CachedConnectionsState>(EMPTY_CONNECTIONS);
 
   useEffect(() => {
-    saveLocalJson(DRAFT_STORAGE_KEY, onboardingDraft);
+    const compactDraft: OnboardingDraft =
+      onboardingDraft.avatarPreviewDataUrl &&
+      onboardingDraft.avatarPreviewDataUrl.startsWith('data:') &&
+      onboardingDraft.avatarPreviewDataUrl.length > 120_000
+        ? { ...onboardingDraft, avatarPreviewDataUrl: null }
+        : onboardingDraft;
+    saveLocalJson(DRAFT_STORAGE_KEY, compactDraft);
   }, [onboardingDraft]);
 
   const setPendingMatch = useCallback((match: MatchProfile | null) => {
@@ -270,7 +329,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    void refreshDetectedLocation();
+    if (!previewMode) void refreshDetectedLocation();
   }, [refreshDetectedLocation]);
 
   const refreshProfile = useCallback(async () => {
@@ -429,8 +488,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         profilePrompts: onboardingDraft.profilePrompts ?? [],
         isDiscoverable: consentDiscoverable,
         consentDiscoverable,
-        consentAiMatching: true,
-        showOnlineStatus: true,
+        consentAiMatching: profile?.consentAiMatching ?? true,
+        showOnlineStatus: profile?.showOnlineStatus ?? true,
       });
       setProfile(saved.profile);
       if (saved.entitlement) {
@@ -483,6 +542,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // does not inherit a stale draft, while keeping user-scoped cache for returning login
     setOnboardingDraft(DEFAULT_ONBOARDING_DRAFT);
     setSkippedIds([]);
+    setPendingMatchState(null);
     removeLocalKey(DRAFT_STORAGE_KEY);
     removeLocalKey(PENDING_MATCH_KEY);
     removeLocalKey(SKIPPED_IDS_KEY);

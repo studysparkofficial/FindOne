@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { AmbientCanvas } from '../components/AmbientCanvas';
+import { hasBasics } from './OnboardingPage';
 import { useAuth } from '../context/AuthContext';
 import { ApiRequestError, discoverMatch, type DiscoverMatchResponse } from '../services/api';
 
@@ -32,7 +32,7 @@ export function MatchingPage() {
     profile,
   };
 
-  const hasGoals = Boolean(onboardingDraft.goalsText.trim() || profile?.goalsText.trim());
+  const hasGoals = Boolean((hasBasics(onboardingDraft) && onboardingDraft.goalsText.trim().length >= 10) || profile?.goalsText.trim());
 
   useEffect(() => {
     if (loadingAuth) return;
@@ -108,39 +108,39 @@ export function MatchingPage() {
 
   return (
     <div className="relative flex min-h-screen flex-col items-center justify-center px-6">
-      <AmbientCanvas />
+
 
       <div className="relative z-10 flex flex-col items-center text-center">
-        {/* Two orbiting paths converging */}
+        {/* Two orbiting points */}
         <div className="relative mb-10 flex h-36 w-36 items-center justify-center">
           <motion.div
             animate={{ rotate: 360 }}
             transition={{ repeat: Infinity, duration: 8, ease: 'linear' }}
-            className="absolute inset-0 rounded-full border border-[#B9A4FA]/25"
+            className="absolute inset-0 rounded-full border border-[#FF997C]/35"
           >
-            <div className="absolute -top-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full bg-[#B9A4FA] shadow-glow-sm" />
+            <div className="absolute -top-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full bg-[#FF997C] shadow-winter-glow" />
           </motion.div>
 
           <motion.div
             animate={{ rotate: -360 }}
             transition={{ repeat: Infinity, duration: 11, ease: 'linear' }}
-            className="absolute inset-5 rounded-full border border-[#F4EFFF]/20"
+            className="absolute inset-5 rounded-full border border-[#924329]/30 dark:border-[#DED2C7]/25"
           >
-            <div className="absolute -bottom-1.5 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rounded-full bg-[#F4EFFF]" />
+            <div className="absolute -bottom-1.5 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rounded-full bg-[#924329] dark:bg-[#DED2C7]" />
           </motion.div>
 
-          <div className="h-4 w-4 rounded-full bg-[#B9A4FA]/80 blur-[1px]" />
+          <div className="h-4 w-4 rounded-full bg-[#FF997C]/85 blur-[1px]" />
         </div>
 
         {error ? (
           <div className="max-w-sm space-y-4">
-            <p className="text-base text-rose-300">{error}</p>
+            <p className="text-base text-rose-700 dark:text-rose-300">{error}</p>
             <button
               type="button"
               onClick={() => navigate('/onboarding')}
-              className="min-h-[44px] rounded-full bg-[#B9A4FA] px-6 text-sm font-semibold text-[#10111A]"
+              className="min-h-[44px] rounded-full bg-[#D74729] px-6 text-sm font-semibold text-white"
             >
-              Return to Onboarding
+              Edit my goals
             </button>
           </div>
         ) : (
@@ -148,7 +148,7 @@ export function MatchingPage() {
             key={stageIndex}
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
-            className="text-lg font-medium tracking-tight text-[#10111A] dark:text-[#F4EFFF]"
+            className="text-lg font-medium tracking-tight text-[#202527] dark:text-[#FFF7EA]"
           >
             {STATUS_MESSAGES[stageIndex]}
           </motion.p>

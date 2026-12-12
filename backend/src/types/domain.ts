@@ -8,7 +8,7 @@ export type ConnectionRequestStatus = 'pending' | 'accepted' | 'declined' | 'wit
 export type WeeklyGoalStatus = 'in_progress' | 'on_track' | 'completed';
 export type LocationVisibility = 'state_country' | 'country_only' | 'hidden';
 export type PlanTier = 'free' | 'plus';
-export type BillingPlanId = 'plus_monthly' | 'plus_quarterly';
+export type BillingPlanId = 'plus_monthly' | 'plus_quarterly' | 'plus_annual';
 
 export interface EntitlementInfo {
   planTier: PlanTier;

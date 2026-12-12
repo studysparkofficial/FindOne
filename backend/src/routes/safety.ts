@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   blockUser,
   createReport,
+  getUserById,
   listBlockedUsers,
   listNotifications,
   markAllNotificationsRead,
@@ -10,6 +11,7 @@ import {
   unblockUser,
 } from '../db/repository.js';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
+import { syncConversationBlockState } from '../services/firebaseAdmin.js';
 import { sanitizeText } from '../utils/sanitize.js';
 
 export const safetyRouter = Router();
@@ -34,6 +36,14 @@ safetyRouter.post('/block', async (req: AuthenticatedRequest, res) => {
     return;
   }
   await blockUser(req.authUser!.id, parsed.data.targetUserId);
+  const targetUser = await getUserById(parsed.data.targetUserId).catch(() => null);
+  if (targetUser) {
+    await syncConversationBlockState({
+      participantUids: [req.authUser!.firebaseUid, targetUser.firebaseUid],
+      blockerUid: req.authUser!.firebaseUid,
+      blocked: true,
+    }).catch(() => undefined);
+  }
   res.json({ blocked: true });
 });
 
@@ -44,6 +54,14 @@ safetyRouter.delete('/block/:userId', async (req: AuthenticatedRequest, res) => 
     return;
   }
   await unblockUser(req.authUser!.id, parsedId.data);
+  const targetUser = await getUserById(parsedId.data).catch(() => null);
+  if (targetUser) {
+    await syncConversationBlockState({
+      participantUids: [req.authUser!.firebaseUid, targetUser.firebaseUid],
+      blockerUid: req.authUser!.firebaseUid,
+      blocked: false,
+    }).catch(() => undefined);
+  }
   res.json({ unblocked: true });
 });
 

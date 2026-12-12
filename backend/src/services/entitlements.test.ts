@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  PLUS_PLANS,
   computeUserEntitlement,
+  evaluatePromoCode,
   hasPremiumDiscoveryFilters,
   TRIAL_DURATION_DAYS,
   TRIAL_DURATION_MS,
@@ -91,5 +93,28 @@ describe('entitlements service', () => {
     expect(hasPremiumDiscoveryFilters({ gender: 'female' })).toBe(true);
     expect(hasPremiumDiscoveryFilters({ country: 'India' })).toBe(true);
     expect(hasPremiumDiscoveryFilters({ state: 'Delhi' })).toBe(true);
+  });
+
+  it('evaluates Winter & Christmas seasonal discounts and promo codes accurately on the server', () => {
+    expect(PLUS_PLANS.plus_monthly.amountInr).toBeLessThan(PLUS_PLANS.plus_monthly.originalAmountInr);
+    expect(PLUS_PLANS.plus_quarterly.bonusDays).toBe(15);
+    expect(PLUS_PLANS.plus_annual.bonusDays).toBe(30);
+
+    const xmasQuarterly = evaluatePromoCode('plus_quarterly', ' xmas30 ');
+    expect(xmasQuarterly.valid).toBe(true);
+    expect(xmasQuarterly.code).toBe('XMAS30');
+    expect(xmasQuarterly.discountPercent).toBe(30);
+    expect(xmasQuarterly.finalAmountPaise).toBe(xmasQuarterly.finalAmountInr * 100);
+    expect(xmasQuarterly.finalAmountInr).toBeLessThan(PLUS_PLANS.plus_quarterly.amountInr);
+
+    const snowMonthly = evaluatePromoCode('plus_monthly', 'FIRSTSNOW');
+    expect(snowMonthly.valid).toBe(true);
+    expect(snowMonthly.discountAmountInr).toBe(30);
+    expect(snowMonthly.finalAmountInr).toBe(PLUS_PLANS.plus_monthly.amountInr - 30);
+
+    const invalid = evaluatePromoCode('plus_annual', 'FAKECODE999');
+    expect(invalid.valid).toBe(false);
+    expect(invalid.discountAmountInr).toBe(0);
+    expect(invalid.finalAmountInr).toBe(PLUS_PLANS.plus_annual.amountInr);
   });
 });

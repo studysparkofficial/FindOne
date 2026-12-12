@@ -1,150 +1,118 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { motion } from 'framer-motion';
-import { ArrowRight, MessageCircle, Moon, Sun } from 'lucide-react';
-import { AmbientCanvas } from '../components/AmbientCanvas';
+import { ArrowRight, ArrowUpRight, Check, Menu, Moon, Plus, Sun, X, Feather, MessagesSquare, Orbit } from 'lucide-react';
 import { AuthModal } from '../components/AuthModal';
 import { Logo } from '../components/Logo';
 import { useAuth } from '../context/AuthContext';
 import { useNotifications } from '../context/NotificationsContext';
 import { useTheme } from '../context/ThemeContext';
+import { goals, goalArt } from '../data/goals';
+import { previewMode } from '../services/firebase';
+import { hasBasics } from './OnboardingPage';
+import '../styles/landing.css';
+
+const links = [['How it works', 'how-it-works'], ['Explore goals', 'goals'], ['FAQ', 'faq']];
+const steps = [
+  [Feather, 'Share your dream', 'Tell us what you want to do, where you are now, and who you’d like beside you.'],
+  [Orbit, 'Find common ground', 'See one person at a time, with a reason you might click. Choose who to reach out to.'],
+  [MessagesSquare, 'Make a plan', 'When you both agree to connect, start a private chat. Set a weekly goal and check in together.'],
+] as const;
+const questions = [
+  ['Is FindOne a dating app?', 'FindOne matches people around shared goals. You can meet a study partner, a collaborator, or a friend. You choose the kind of connection you want.'],
+  ['Do I need an account?', 'You can explore without an account. Sign in to send a request, save your profile, and start chatting after someone accepts.'],
+  ['How does matching work?', 'FindOne compares your goals, interests, experience, schedule, and preferred pace. You can narrow the results with filters or revisit people you skipped.'],
+  ['Who can see my profile?', 'A guest draft stays out of discovery. You decide whether to list your signed-in profile and how much of your location to show. You can change your visibility in Settings.'],
+  ['How do I stay in control?', 'You can decline or withdraw requests, and block or report people from a conversation. Keep personal contact details private until you feel comfortable.'],
+];
 
 export function LandingPage() {
   const navigate = useNavigate();
   const { theme, toggleTheme } = useTheme();
-  const { firebaseUser, profile, cachedConnections, onboardingDraft } = useAuth();
+  const { firebaseUser, profile, onboardingDraft } = useAuth();
   const { totalUnreadMessages } = useNotifications();
   const [authOpen, setAuthOpen] = useState(false);
-
-  const hasSavedDraft = onboardingDraft.goalsText.trim().length >= 10;
-  const savedConnectionsCount = cachedConnections.accepted.length;
-
+  const [menu, setMenu] = useState(false);
+  const ready = !!profile || (hasBasics(onboardingDraft) && onboardingDraft.goalsText.trim().length >= 10);
+  const start = () => navigate(ready ? '/discover' : '/onboarding');
+  const firstName = profile?.displayName.split(' ')[0];
+  const label = ready ? 'Continue discovery' : 'Find my person';
   return (
-    <div className="relative flex min-h-screen flex-col overflow-hidden">
-      <AmbientCanvas />
-
-      {/* Subtle top ambient radial glow */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute left-1/2 top-0 h-[420px] w-[720px] -translate-x-1/2 rounded-full bg-[#B9A4FA]/10 blur-[120px]"
-      />
-
-      <header className="pt-safe relative z-10 mx-auto flex h-20 w-full max-w-6xl items-center justify-between px-6">
-        <Logo size="md" />
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={toggleTheme}
-            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-            className="flex h-10 w-10 items-center justify-center rounded-full border border-black/10 text-[#5A5B70] transition hover:border-[#B9A4FA]/40 dark:border-white/10 dark:text-[#85869C] dark:hover:text-[#F4EFFF]"
-          >
-            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </button>
-          {firebaseUser ? (
-            <div className="flex items-center gap-2">
-              {totalUnreadMessages > 0 && (
-                <button
-                  type="button"
-                  onClick={() => navigate('/messages')}
-                  className="inline-flex min-h-[40px] items-center gap-2 rounded-full border border-rose-500/40 bg-rose-500/10 px-4 text-xs font-semibold text-rose-500 transition hover:bg-rose-500/20 dark:text-rose-300"
-                >
-                  <span className="h-2 w-2 rounded-full bg-rose-500" />
-                  <MessageCircle className="h-3.5 w-3.5" />
-                  {totalUnreadMessages} New
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => navigate('/discover')}
-                className="min-h-[42px] rounded-full border border-[#B9A4FA]/30 px-5 text-sm font-medium text-[#7C5DFA] transition hover:bg-[#B9A4FA]/10 dark:text-[#F4EFFF]"
-              >
-                Open App
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setAuthOpen(true)}
-              className="min-h-[42px] rounded-full px-4 text-sm font-medium text-[#5A5B70] transition hover:text-[#10111A] dark:text-[#85869C] dark:hover:text-[#F4EFFF]"
-            >
-              Sign in
+    <div className="home" onKeyDown={e => { if (e.key === 'Escape') setMenu(false); }}>
+      <div className="panorama">
+        <div className="landscape" aria-hidden="true" />
+        <header className="home-bar">
+          <a href="#" aria-label="FindOne home"><Logo /></a>
+          <nav aria-label="Primary navigation" className={menu ? 'menu-open' : ''}>
+            {links.map(([name, id]) => <a key={id} href={'#' + id} onClick={e => { e.preventDefault(); setMenu(false); document.getElementById(id)?.scrollIntoView(); }}>{name}</a>)}
+          </nav>
+          <div className="home-actions">
+            <button className="theme-switch" onClick={toggleTheme} aria-label={'Switch to ' + (theme === 'dark' ? 'light' : 'dark') + ' mode'}>
+              {theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}
             </button>
-          )}
-        </div>
-      </header>
-
-      <main className="relative z-10 flex flex-1 items-center justify-center px-6 pb-16">
-        <motion.div
-          initial={{ opacity: 0, y: 18 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
-          className="mx-auto max-w-2xl text-center"
-        >
-          <h1 className="text-4xl font-semibold leading-[1.12] tracking-tight text-[#10111A] dark:text-[#F4EFFF] sm:text-6xl">
-            Somewhere, someone shares your dream.
-          </h1>
-
-          <p className="mx-auto mt-6 max-w-lg text-base leading-relaxed text-[#5A5B70] dark:text-[#85869C] sm:text-lg">
-            Different lives. Similar ambitions. One meaningful connection.
-          </p>
-
-          <div className="mt-10 flex flex-col items-center gap-4">
-            {firebaseUser && (profile || hasSavedDraft) ? (
-              <div className="flex flex-wrap items-center justify-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => navigate(totalUnreadMessages > 0 ? '/messages' : '/discover')}
-                  className="group inline-flex min-h-[54px] items-center gap-2.5 rounded-full bg-[#B9A4FA] px-8 text-base font-semibold text-[#10111A] shadow-glow-sm transition duration-200 hover:bg-[#D5C9FC] hover:shadow-glow-md focus:outline-none focus:ring-2 focus:ring-[#B9A4FA]/50"
-                >
-                  Welcome back, {profile?.displayName || onboardingDraft.displayName || 'Friend'}
-                  <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
-                </button>
-                {savedConnectionsCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => navigate('/messages')}
-                    className="inline-flex min-h-[54px] items-center gap-2 rounded-full border border-black/10 px-6 text-sm font-medium text-[#10111A] transition hover:border-[#B9A4FA]/40 dark:border-white/15 dark:text-[#F4EFFF]"
-                  >
-                    <MessageCircle className="h-4 w-4 text-[#B9A4FA]" />
-                    Messages ({savedConnectionsCount})
-                    {totalUnreadMessages > 0 && (
-                      <span className="h-2 w-2 rounded-full bg-rose-500" />
-                    )}
-                  </button>
-                )}
-              </div>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => navigate(hasSavedDraft ? '/discover' : '/onboarding')}
-                  className="group inline-flex min-h-[54px] items-center gap-2.5 rounded-full bg-[#B9A4FA] px-8 text-base font-semibold text-[#10111A] shadow-glow-sm transition duration-200 hover:bg-[#D5C9FC] hover:shadow-glow-md focus:outline-none focus:ring-2 focus:ring-[#B9A4FA]/50"
-                >
-                  {hasSavedDraft ? 'Continue Discovery' : 'Find My Person'}
-                  <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
-                </button>
-                <p className="text-xs tracking-wide text-[#5A5B70] dark:text-[#85869C]">
-                  {hasSavedDraft
-                    ? 'Your saved goals and discovery progress are ready.'
-                    : 'No account needed to get started.'}
-                </p>
-              </>
-            )}
+            {firebaseUser ? (
+              <button className="sign-in" onClick={() => totalUnreadMessages ? navigate('/messages') : start()}>
+                {totalUnreadMessages ? 'Messages (' + totalUnreadMessages + ')' : 'Open app'}
+              </button>
+            ) : <button className="sign-in" onClick={() => setAuthOpen(true)}>Sign in</button>}
+            <button className="menu-toggle" aria-label="Menu" aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? <X/> : <Menu/>}</button>
           </div>
-        </motion.div>
+        </header>
+        <section className="dream" aria-labelledby="headline">
+          <h1 id="headline">Somewhere, someone<br />shares <em>your dream.</em></h1>
+          <p>Meet a study partner, co-founder, or friend who’s<br className="desktop-break" /> working toward the same goal as you.</p>
+          <button className="action" onClick={start}>{label}<ArrowRight size={20} /></button>
+          <small>{firstName ? 'Welcome back, ' + firstName + '.' : ready ? 'Pick up where you left off.' : 'No account needed to get started.'}</small>
+        </section>
+      </div>
+      <main>
+        <section className="goal-section" id="goals">
+          <h2>Who are you looking for?</h2>
+          <div className="goal-grid">
+            {goals.map(({label}, i) => (
+              <button key={label} onClick={() => navigate(profile ? '/discover?lookingFor='+encodeURIComponent(goals[i].pref) : '/onboarding?goal=' + i)}>
+                <span className="goal-art" style={goalArt(i)} />
+                <span>{label}</span>
+                <ArrowUpRight size={16} />
+              </button>
+            ))}
+          </div>
+        </section>
+        <section className="how" id="how-it-works">
+          <h2>How it works</h2>
+          <p>Different lives. Similar ambitions. One meaningful connection.</p>
+          <div className="steps">
+            {steps.map(([Icon,title,body], i) => <article key={title}>
+              <span><Icon size={25} strokeWidth={1.6}/></span>
+              <h3>{title}</h3><p>{body}</p>
+              {i < 2 && <i aria-hidden="true" />}
+            </article>)}
+          </div>
+          <button className="action" onClick={start}>Get started <ArrowRight size={18}/></button>
+        </section>
+        <section className="faq" id="faq">
+          <h2>Common questions</h2>
+          {questions.map(([q, a]) => <details key={q}><summary>{q}<Plus size={20}/></summary><p>{a}</p></details>)}
+        </section>
       </main>
-
-      <AuthModal
-        isOpen={authOpen}
-        onClose={() => setAuthOpen(false)}
-        headline="Welcome back."
-        subheadline="Sign in to restore your profile, connections, and conversations."
-        initialMode="signin"
-        onSuccess={() => {
-          setAuthOpen(false);
-          navigate('/discover');
-        }}
-      />
+      <footer className="home-footer">
+        <a href="#"><Logo size="sm"/></a>
+        <span>© {new Date().getFullYear()} FindOne</span>
+        <a href="#headline" onClick={e=>{e.preventDefault(); window.scrollTo(0,0);}}> Back to top ↑</a>
+      </footer>
+      {!previewMode ? (
+        <AuthModal isOpen={authOpen} onClose={() => setAuthOpen(false)} headline="Welcome back"
+          subheadline="Pick up your goals and conversations." initialMode="signin"
+          onSuccess={() => { setAuthOpen(false); navigate('/discover'); }} />
+      ) : authOpen && (
+        <div className="modal-veil" onKeyDown={e => { if (e.key === 'Escape') setAuthOpen(false); }}>
+          <section className="paper modal-sheet" role="dialog" aria-modal="true" aria-label="Guest access">
+            <button className="close-x" aria-label="Close" autoFocus onClick={() => setAuthOpen(false)}><X/></button>
+            <Logo/><h2>Try FindOne as a guest</h2>
+            <p>Sign-in is unavailable in this preview. Explore sample matches and try a weekly goal. Your changes stay in this browser.</p>
+            <button className="action" onClick={start}>Continue as guest <Check size={18}/></button>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

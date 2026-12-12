@@ -3,14 +3,17 @@ import type { DiscoverableCandidate } from '../types/domain.js';
 import {
   blockUser,
   clearSkippedProfiles,
+  createConnectionRequest,
   createNotification,
   deleteConversationGoal,
   ensureUserByFirebaseUid,
+  getBlockDirectionForPair,
   getConversationGoal,
   getExcludedUserIdsForUser,
   getProfileByUserId,
   getSeenAiExposures,
   listBlockedUsers,
+  listConnectionsForUser,
   listDiscoverableCandidates,
   listNotifications,
   markAllNotificationsRead,
@@ -18,6 +21,7 @@ import {
   recordAiExposure,
   recordSkippedProfile,
   unblockUser,
+  updateConnectionRequestStatus,
   updateUserDemographics,
   upsertConversationGoal,
   upsertProfile,
@@ -308,5 +312,102 @@ describe('Repository discovery filters, blocks, skipped reset, notifications & s
       [viewer.id, ...Array.from(excludedAfterReset)],
     );
     expect(afterReset.some((c) => c.userId === realCandidate.id)).toBe(true);
+  });
+
+  it('keeps accepted connections for WhatsApp/Telegram message history across block and unblock', async () => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const alice = await ensureUserByFirebaseUid({
+      firebaseUid: `alice-${suffix}`,
+      email: null,
+      emailVerified: false,
+    });
+    const bob = await ensureUserByFirebaseUid({
+      firebaseUid: `bob-${suffix}`,
+      email: null,
+      emailVerified: false,
+    });
+
+    await upsertProfile(alice.id, {
+      displayName: 'Alice',
+      avatarUrl: null,
+      avatarType: 'generated',
+      goalsText: 'Learning distributed systems.',
+      experienceText: '',
+      interests: ['Systems'],
+      connectionPreferences: [],
+      commitmentLevel: 'steady',
+      availability: 'weekends',
+      preferredLanguage: 'en',
+      isDiscoverable: true,
+      consentDiscoverable: true,
+      consentAiMatching: true,
+      showOnlineStatus: true,
+      embedding: null,
+      embeddingModel: null,
+    });
+    await upsertProfile(bob.id, {
+      displayName: 'Bob',
+      avatarUrl: null,
+      avatarType: 'generated',
+      goalsText: 'Building cloud apps.',
+      experienceText: '',
+      interests: ['Cloud'],
+      connectionPreferences: [],
+      commitmentLevel: 'steady',
+      availability: 'weekends',
+      preferredLanguage: 'en',
+      isDiscoverable: true,
+      consentDiscoverable: true,
+      consentAiMatching: true,
+      showOnlineStatus: true,
+      embedding: null,
+      embeddingModel: null,
+    });
+
+    const req = await createConnectionRequest({
+      senderId: alice.id,
+      recipientId: bob.id,
+      introMessage: 'Hi Bob!',
+    });
+    await updateConnectionRequestStatus({
+      id: req.id,
+      status: 'accepted',
+      conversationId: `conv-${suffix}`,
+    });
+
+    // Alice blocks Bob
+    await blockUser(alice.id, bob.id);
+
+    const aliceDir = await getBlockDirectionForPair(alice.id, bob.id);
+    expect(aliceDir.blockedByMe).toBe(true);
+    expect(aliceDir.blockedByMeAt).toBeTruthy();
+    expect(aliceDir.blockedByOther).toBe(false);
+
+    const bobDir = await getBlockDirectionForPair(bob.id, alice.id);
+    expect(bobDir.blockedByMe).toBe(false);
+    expect(bobDir.blockedByOther).toBe(true);
+
+    const aliceConnsBlocked = await listConnectionsForUser(alice.id);
+    const aliceBobConn = aliceConnsBlocked.find((c) => c.otherUser.userId === bob.id);
+    expect(aliceBobConn?.blockedByMe).toBe(true);
+    expect(aliceBobConn?.otherUser.showOnlineStatus).toBe(false);
+
+    // Bob still keeps the conversation to send messages (stored while blocked), with subtle blocked flag
+    const bobConnsBlocked = await listConnectionsForUser(bob.id);
+    const bobAliceConn = bobConnsBlocked.find((c) => c.otherUser.userId === alice.id);
+    expect(bobAliceConn?.blockedByMe).toBe(false);
+    expect(bobAliceConn?.blockedByOther).toBe(true);
+    expect(bobAliceConn?.otherUser.showOnlineStatus).toBe(false);
+
+    // Alice unblocks Bob -> connection metadata clears immediately so stored messages appear
+    await unblockUser(alice.id, bob.id);
+    const aliceConnsUnblocked = await listConnectionsForUser(alice.id);
+    const restored = aliceConnsUnblocked.find((c) => c.otherUser.userId === bob.id);
+    expect(restored?.blockedByMe).toBe(false);
+    expect(restored?.blockedByMeAt).toBeNull();
+
+    const bobConnsUnblocked = await listConnectionsForUser(bob.id);
+    const bobRestored = bobConnsUnblocked.find((c) => c.otherUser.userId === alice.id);
+    expect(bobRestored?.blockedByOther).toBe(false);
   });
 });

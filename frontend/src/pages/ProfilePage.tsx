@@ -32,6 +32,7 @@ export function ProfilePage() {
     onboardingDraft,
     accountDemographics,
     refreshProfile,
+    setPendingMatch,
     refreshDetectedLocation,
   } = useAuth();
 
@@ -195,6 +196,7 @@ export function ProfilePage() {
         consentAiMatching: profile?.consentAiMatching ?? true,
         showOnlineStatus: profile?.showOnlineStatus ?? true,
       });
+      setPendingMatch(null);
       await refreshProfile();
       setSavedBanner(true);
     } catch (err) {
@@ -220,35 +222,35 @@ export function ProfilePage() {
   return (
     <AppShell>
       <div className="mx-auto max-w-2xl px-4 py-8 sm:px-6">
-        <h1 className="text-2xl font-semibold tracking-tight text-[#10111A] dark:text-[#F4EFFF]">
+        <h1 className="page-title">
           Your Profile
         </h1>
-        <p className="mt-1 text-sm text-[#5A5B70] dark:text-[#85869C]">
+        <p className="mt-1 text-sm text-[#595551] dark:text-[#C2C9D0]">
           Updating your goals or icebreakers automatically refreshes your matching embeddings.
         </p>
 
         {/* Profile Completeness Card */}
-        <div className="glass-panel mt-5 rounded-3xl border border-black/10 p-5 dark:border-white/10">
+        <div className="glass-panel mt-5 rounded-3xl border border-[#924329]/16 p-5 dark:border-[#DED2C7]/16">
           <div className="flex items-center justify-between gap-3">
-            <span className="text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+            <span className="text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
               Profile Completeness
             </span>
-            <span className="text-sm font-semibold tabular-nums text-[#7C5DFA] dark:text-[#B9A4FA]">
+            <span className="text-sm font-semibold tabular-nums text-[#924329] dark:text-[#FF997C]">
               {completeness.percent}%
             </span>
           </div>
-          <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+          <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-[#924329]/12 dark:bg-white/10">
             <div
-              className="h-full rounded-full bg-[#B9A4FA] transition-all duration-300"
+              className="h-full rounded-full bg-[#924329] transition-all duration-300 dark:bg-[#FF997C]"
               style={{ width: `${completeness.percent}%` }}
             />
           </div>
           {completeness.missing.length > 0 ? (
-            <p className="mt-2 text-xs text-[#5A5B70] dark:text-[#85869C]">
+            <p className="mt-2 text-xs text-[#595551] dark:text-[#C2C9D0]">
               Next up: {completeness.missing.slice(0, 3).join(' · ')}
             </p>
           ) : (
-            <p className="mt-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+            <p className="mt-2 text-xs font-medium text-emerald-700 dark:text-[#7ED4B4]">
               Your profile is complete and ready for high-signal matches.
             </p>
           )}
@@ -256,17 +258,17 @@ export function ProfilePage() {
 
         <form onSubmit={handleSave} className="mt-6 space-y-6">
           {error && (
-            <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-200">
+            <div className="rounded-2xl border border-[#C94A5A]/30 bg-[#C94A5A]/10 p-4 text-xs text-[#A32E3D] dark:text-[#F6B2BA]">
               {error}
             </div>
           )}
           {savedBanner && (
-            <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs text-emerald-700 dark:text-emerald-200">
+            <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs text-emerald-800 dark:text-[#7ED4B4]">
               Profile saved and matching embeddings updated.
             </div>
           )}
 
-          <div className="glass-panel flex items-center gap-5 rounded-3xl border border-black/10 p-6 dark:border-white/10">
+          <div className="glass-panel flex items-center gap-5 rounded-3xl border border-[#924329]/16 p-6 dark:border-[#DED2C7]/16">
             <GeneratedAvatar name={displayName || 'F'} avatarUrl={avatarUrl} size="lg" />
             <input
               ref={fileInputRef}
@@ -283,7 +285,7 @@ export function ProfilePage() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex min-h-[42px] items-center gap-2 rounded-full border border-[#B9A4FA]/40 bg-[#B9A4FA]/10 px-4 text-xs font-medium text-[#7C5DFA] dark:text-[#F4EFFF]"
+                className="inline-flex min-h-[42px] items-center gap-2 rounded-full border border-[#924329]/30 bg-[#924329]/10 px-4 text-xs font-medium text-[#924329] transition hover:bg-[#924329]/15 dark:border-[#FF997C]/35 dark:bg-[#FF997C]/15 dark:text-[#FFD0BC] dark:hover:bg-[#FF997C]/25"
               >
                 <Upload className="h-3.5 w-3.5" />
                 Change Photo
@@ -295,7 +297,7 @@ export function ProfilePage() {
                     setAvatarUrl(null);
                     setAvatarType('generated');
                   }}
-                  className="min-h-[42px] rounded-full border border-black/15 px-4 text-xs text-[#5A5B70] dark:border-white/10 dark:text-[#85869C]"
+                  className="min-h-[42px] rounded-full border border-[#924329]/18 px-4 text-xs text-[#595551] transition hover:text-[#202527] dark:border-[#DED2C7]/15 dark:text-[#C2C9D0] dark:hover:text-[#FFF7EA]"
                 >
                   Use Generated Avatar
                 </button>
@@ -303,9 +305,9 @@ export function ProfilePage() {
             </div>
           </div>
 
-          <div className="glass-panel space-y-5 rounded-3xl border border-black/10 p-6 dark:border-white/10">
+          <div className="glass-panel space-y-5 rounded-3xl border border-[#924329]/16 p-6 dark:border-[#DED2C7]/16">
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                 Display Name
               </label>
               <input
@@ -314,13 +316,13 @@ export function ProfilePage() {
                 maxLength={80}
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
-                className="mt-2 min-h-[46px] w-full rounded-2xl border border-black/10 bg-black/5 px-4 text-sm text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                className="mt-2 min-h-[46px] w-full rounded-2xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-4 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA]"
               />
             </div>
 
             <div className="grid gap-4 sm:grid-cols-3">
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Age
                 </label>
                 <input
@@ -330,18 +332,18 @@ export function ProfilePage() {
                   value={ageInput}
                   onChange={(e) => setAgeInput(e.target.value)}
                   placeholder="e.g. 22"
-                  className="mt-2 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                  className="mt-2 min-h-[44px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]/70"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Gender
                 </label>
                 <select
                   value={gender}
                   onChange={(e) => setGender(e.target.value as Gender)}
-                  className="mt-2 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-2 min-h-[44px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="unspecified">Not specified</option>
                   <option value="female">Female</option>
@@ -352,13 +354,13 @@ export function ProfilePage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Current Role
                 </label>
                 <select
                   value={roleStatus}
                   onChange={(e) => setRoleStatus(e.target.value as RoleStatus)}
-                  className="mt-2 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-2 min-h-[44px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="unspecified">Not specified</option>
                   <option value="student">Student</option>
@@ -370,15 +372,15 @@ export function ProfilePage() {
             </div>
 
             {/* Location & Region */}
-            <div className="rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.02]">
+            <div className="rounded-2xl border border-[#924329]/12 bg-[#FFFBF5]/60 p-4 dark:border-[#DED2C7]/12 dark:bg-white/[0.03]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <MapPin className="h-4 w-4 text-[#7C5DFA] dark:text-[#B9A4FA]" />
-                  <span className="text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                  <MapPin className="h-4 w-4 text-[#924329] dark:text-[#FF997C]" />
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                     Location &amp; Region
                   </span>
                   {profile?.regionVerified && (country || stateName) && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-[#7ED4B4]">
                       <CheckCircle2 className="h-3.5 w-3.5" />
                       Region verified
                     </span>
@@ -389,19 +391,19 @@ export function ProfilePage() {
                   type="button"
                   disabled={detectingLocation}
                   onClick={() => void handleUseDetectedLocation()}
-                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-[#B9A4FA]/35 bg-[#B9A4FA]/10 px-3 text-xs font-medium text-[#7C5DFA] transition hover:bg-[#B9A4FA]/20 disabled:opacity-50 dark:text-[#D5C9FC]"
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-[#924329]/30 bg-[#924329]/10 px-3 text-xs font-medium text-[#924329] transition hover:bg-[#924329]/15 disabled:opacity-50 dark:border-[#FF997C]/35 dark:bg-[#FF997C]/15 dark:text-[#FFD0BC] dark:hover:bg-[#FF997C]/25"
                 >
                   {detectingLocation ? 'Detecting...' : 'Auto-detect region'}
                 </button>
               </div>
 
               {detectNote && (
-                <p className="mt-2 text-xs text-[#7C5DFA] dark:text-[#D5C9FC]">{detectNote}</p>
+                <p className="mt-2 text-xs text-[#A13B22] dark:text-[#FF997C]">{detectNote}</p>
               )}
 
               <div className="mt-3 grid gap-3 sm:grid-cols-3">
                 <div>
-                  <label className="block text-[11px] font-medium text-[#5A5B70] dark:text-[#85869C]">
+                  <label className="block text-[11px] font-medium text-[#595551] dark:text-[#C2C9D0]">
                     Country
                   </label>
                   <select
@@ -410,7 +412,7 @@ export function ProfilePage() {
                       setCountry(e.target.value);
                       setStateName('');
                     }}
-                    className="mt-1 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                    className="mt-1 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                   >
                     <option value="">Select country</option>
                     {COUNTRIES_AND_STATES.map((c) => (
@@ -422,14 +424,14 @@ export function ProfilePage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-medium text-[#5A5B70] dark:text-[#85869C]">
+                  <label className="block text-[11px] font-medium text-[#595551] dark:text-[#C2C9D0]">
                     State / Region
                   </label>
                   {availableStates.length > 0 ? (
                     <select
                       value={stateName}
                       onChange={(e) => setStateName(e.target.value)}
-                      className="mt-1 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                      className="mt-1 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                     >
                       <option value="">Select state / region</option>
                       {availableStates.map((st) => (
@@ -445,13 +447,13 @@ export function ProfilePage() {
                       value={stateName}
                       onChange={(e) => setStateName(e.target.value)}
                       placeholder="State / Province"
-                      className="mt-1 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                      className="mt-1 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]/70"
                     />
                   )}
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-medium text-[#5A5B70] dark:text-[#85869C]">
+                  <label className="block text-[11px] font-medium text-[#595551] dark:text-[#C2C9D0]">
                     Public Visibility
                   </label>
                   <select
@@ -463,7 +465,7 @@ export function ProfilePage() {
                         : locationVisibility
                     }
                     onChange={(e) => setLocationVisibility(e.target.value as LocationVisibility)}
-                    className="mt-1 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                    className="mt-1 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                   >
                     {!(Number(ageInput) >= 13 && Number(ageInput) < 18) && (
                       <option value="state_country">Show State &amp; Country</option>
@@ -475,14 +477,14 @@ export function ProfilePage() {
               </div>
 
               {Number(ageInput) >= 13 && Number(ageInput) < 18 && (
-                <p className="mt-2.5 text-[11px] text-[#5A5B70] dark:text-[#85869C]">
+                <p className="mt-2.5 text-[11px] text-[#595551] dark:text-[#C2C9D0]">
                   Safety privacy: members aged 13–17 only share country-level or hidden location publicly.
                 </p>
               )}
             </div>
 
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                 Goals &amp; Ambitions
               </label>
               <textarea
@@ -492,12 +494,12 @@ export function ProfilePage() {
                 maxLength={2000}
                 value={goalsText}
                 onChange={(e) => setGoalsText(e.target.value)}
-                className="mt-2 w-full rounded-2xl border border-black/10 bg-black/5 p-4 text-sm leading-relaxed text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                className="mt-2 w-full rounded-2xl border border-[#924329]/15 bg-[#FFFBF5]/85 p-4 text-sm leading-relaxed text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA]"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                 Current Experience
               </label>
               <textarea
@@ -505,12 +507,12 @@ export function ProfilePage() {
                 maxLength={2000}
                 value={experienceText}
                 onChange={(e) => setExperienceText(e.target.value)}
-                className="mt-2 w-full rounded-2xl border border-black/10 bg-black/5 p-4 text-sm leading-relaxed text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                className="mt-2 w-full rounded-2xl border border-[#924329]/15 bg-[#FFFBF5]/85 p-4 text-sm leading-relaxed text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA]"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                 Interests
               </label>
               <div className="mt-2 flex gap-2">
@@ -529,7 +531,7 @@ export function ProfilePage() {
                     }
                   }}
                   placeholder="Add an interest and press Enter..."
-                  className="min-h-[42px] flex-1 rounded-xl border border-black/10 bg-black/5 px-3.5 text-sm text-[#10111A] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                  className="min-h-[42px] flex-1 rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3.5 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]/70"
                 />
               </div>
               <div className="mt-2.5 flex flex-wrap gap-2">
@@ -538,7 +540,7 @@ export function ProfilePage() {
                     key={tag}
                     type="button"
                     onClick={() => setInterests(interests.filter((i) => i !== tag))}
-                    className="rounded-full bg-[#B9A4FA]/15 px-3 py-1 text-xs font-medium text-[#7C5DFA] dark:text-[#D5C9FC]"
+                    className="rounded-full border border-[#924329]/25 bg-[#924329]/10 px-3 py-1 text-xs font-medium text-[#924329] dark:border-[#FF997C]/30 dark:bg-[#FF997C]/15 dark:text-[#FFD0BC]"
                   >
                     {tag} ×
                   </button>
@@ -547,7 +549,7 @@ export function ProfilePage() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                 Who You&apos;d Love to Meet
               </label>
               <div className="mt-2.5 flex flex-wrap gap-2">
@@ -564,11 +566,11 @@ export function ProfilePage() {
                       }
                       className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium transition ${
                         selected
-                          ? 'border-[#B9A4FA] bg-[#B9A4FA]/20 text-[#10111A] dark:text-[#F4EFFF]'
-                          : 'border-black/10 text-[#5A5B70] dark:border-white/10 dark:text-[#85869C]'
+                          ? 'border-[#924329]/40 bg-[#924329]/12 text-[#202527] dark:border-[#FF997C]/50 dark:bg-[#FF997C]/18 dark:text-[#FFF7EA]'
+                          : 'border-[#924329]/15 text-[#595551] hover:border-[#924329]/35 dark:border-[#DED2C7]/15 dark:text-[#C2C9D0]'
                       }`}
                     >
-                      {selected && <Check className="h-3 w-3 text-[#7C5DFA] dark:text-[#B9A4FA]" />}
+                      {selected && <Check className="h-3 w-3 text-[#924329] dark:text-[#FF997C]" />}
                       {pref}
                     </button>
                   );
@@ -578,13 +580,13 @@ export function ProfilePage() {
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Commitment Level
                 </label>
                 <select
                   value={commitmentLevel}
                   onChange={(e) => setCommitmentLevel(e.target.value as CommitmentLevel)}
-                  className="mt-2 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-2 min-h-[44px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="unspecified">Prefer not to say</option>
                   <option value="casual">Casual check-ins</option>
@@ -593,13 +595,13 @@ export function ProfilePage() {
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Availability
                 </label>
                 <select
                   value={availability}
                   onChange={(e) => setAvailability(e.target.value as Availability)}
-                  className="mt-2 min-h-[44px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-2 min-h-[44px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="unspecified">Prefer not to say</option>
                   <option value="flexible">Flexible</option>
@@ -612,14 +614,14 @@ export function ProfilePage() {
           </div>
 
           {/* Profile Prompts (Icebreakers) */}
-          <div className="glass-panel space-y-4 rounded-3xl border border-black/10 p-6 dark:border-white/10">
+          <div className="glass-panel space-y-4 rounded-3xl border border-[#924329]/16 p-6 dark:border-[#DED2C7]/16">
             <div className="flex items-center justify-between gap-3">
               <div>
-                <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
-                  <MessageSquareQuote className="h-4 w-4 text-[#7C5DFA] dark:text-[#B9A4FA]" />
+                <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
+                  <MessageSquareQuote className="h-4 w-4 text-[#924329] dark:text-[#FF997C]" />
                   Profile Icebreakers ({profilePrompts.length}/3)
                 </h2>
-                <p className="mt-1 text-xs text-[#5A5B70] dark:text-[#85869C]">
+                <p className="mt-1 text-xs text-[#595551] dark:text-[#C2C9D0]">
                   Optional conversation starters shown on your Discover card and in chat info.
                 </p>
               </div>
@@ -627,7 +629,7 @@ export function ProfilePage() {
                 <button
                   type="button"
                   onClick={handleAddPrompt}
-                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-full border border-[#B9A4FA]/40 bg-[#B9A4FA]/10 px-3.5 text-xs font-medium text-[#7C5DFA] dark:text-[#D5C9FC]"
+                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-full border border-[#924329]/30 bg-[#924329]/10 px-3.5 text-xs font-medium text-[#924329] transition hover:bg-[#924329]/15 dark:border-[#FF997C]/35 dark:bg-[#FF997C]/15 dark:text-[#FFD0BC]"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Add prompt
@@ -636,7 +638,7 @@ export function ProfilePage() {
             </div>
 
             {profilePrompts.length === 0 ? (
-              <p className="text-xs text-[#5A5B70] dark:text-[#85869C]">
+              <p className="text-xs text-[#595551] dark:text-[#C2C9D0]">
                 Add a quick icebreaker so matches have an effortless way to say hello.
               </p>
             ) : (
@@ -644,13 +646,13 @@ export function ProfilePage() {
                 {profilePrompts.map((prompt, index) => (
                   <div
                     key={`${index}-${prompt.question}`}
-                    className="space-y-2.5 rounded-2xl border border-black/10 bg-black/[0.03] p-4 dark:border-white/10 dark:bg-white/[0.03]"
+                    className="space-y-2.5 rounded-2xl border border-[#924329]/12 bg-[#FFFBF5]/60 p-4 dark:border-[#DED2C7]/12 dark:bg-white/[0.03]"
                   >
                     <div className="flex items-center gap-2">
                       <select
                         value={prompt.question}
                         onChange={(e) => handleUpdatePrompt(index, { question: e.target.value })}
-                        className="min-h-[38px] flex-1 rounded-xl border border-black/10 bg-white px-3 text-xs font-medium text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                        className="min-h-[38px] flex-1 rounded-xl border border-[#924329]/15 bg-white px-3 text-xs font-medium text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                       >
                         {PROFILE_PROMPT_QUESTIONS.map((q) => (
                           <option key={q} value={q}>
@@ -667,7 +669,7 @@ export function ProfilePage() {
                         type="button"
                         onClick={() => handleRemovePrompt(index)}
                         aria-label="Remove icebreaker prompt"
-                        className="flex h-9 w-9 items-center justify-center rounded-full text-[#5A5B70] hover:bg-rose-500/10 hover:text-rose-500 dark:text-[#85869C]"
+                        className="flex h-9 w-9 items-center justify-center rounded-full text-[#595551] hover:bg-[#C94A5A]/12 hover:text-[#C94A5A] dark:text-[#C2C9D0] dark:hover:text-[#E47280]"
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
@@ -678,7 +680,7 @@ export function ProfilePage() {
                       value={prompt.answer}
                       onChange={(e) => handleUpdatePrompt(index, { answer: e.target.value })}
                       placeholder="Write a short, authentic answer..."
-                      className="min-h-[42px] w-full rounded-xl border border-black/10 bg-white px-3.5 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                      className="min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-white px-3.5 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]/70"
                     />
                   </div>
                 ))}
@@ -689,7 +691,7 @@ export function ProfilePage() {
           <button
             type="submit"
             disabled={saving}
-            className="inline-flex min-h-[48px] items-center gap-2 rounded-full bg-[#B9A4FA] px-7 text-sm font-semibold text-[#10111A] shadow-glow-sm hover:bg-[#D5C9FC] disabled:opacity-50"
+            className="inline-flex min-h-[48px] items-center gap-2 rounded-full bg-[#D74729] px-7 text-sm font-semibold text-white shadow-sm transition hover:bg-[#BD3920] disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
             {saving ? 'Saving...' : 'Save Profile'}

@@ -24,7 +24,7 @@ describe('LandingPage', () => {
       </ThemeProvider>,
     );
 
-    expect(screen.getByText('Somewhere, someone shares your dream.')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Somewhere, someone shares your dream.' })).toBeInTheDocument();
     expect(
       screen.getByText('Different lives. Similar ambitions. One meaningful connection.'),
     ).toBeInTheDocument();

@@ -26,7 +26,7 @@ import { generateFemalePersonaMatch } from '../services/ai/personaChat.js';
 import { createEmbeddingProvider, createExplanationProvider } from '../services/ai/providers.js';
 import {
   computeUserEntitlement,
-  hasPremiumDiscoveryFilters,
+  // hasPremiumDiscoveryFilters,
 } from '../services/entitlements.js';
 import {
   buildProfileEmbeddingText,
@@ -213,6 +213,7 @@ matchRouter.post('/discover', optionalAuth, async (req: AuthenticatedRequest, re
     const effectiveFilters = hasActiveFilters ? activeFilters : undefined;
     const entitlement = computeUserEntitlement(authUser ?? null);
 
+    /* Premium filter paywall commented out for now
     if (hasPremiumDiscoveryFilters(effectiveFilters) && !entitlement.canUsePremiumFilters) {
       const teaserCandidates = await listDiscoverableCandidates(
         null,
@@ -233,6 +234,7 @@ matchRouter.post('/discover', optionalAuth, async (req: AuthenticatedRequest, re
       });
       return;
     }
+    */
 
     const aiExcludedIds = new Set<string>(realExcludedIds);
     seenAi.userIds.forEach((id) => aiExcludedIds.add(id));

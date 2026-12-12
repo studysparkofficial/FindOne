@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "build:preview": "node scripts/preview.mjs"
   },
   "dependencies": {
     "firebase": "^11.1.0",

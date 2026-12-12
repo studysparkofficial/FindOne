@@ -242,27 +242,78 @@ export async function postHumanMessageToConversation(params: {
   senderUid: string;
   recipientUid: string;
   text: string;
-}): Promise<void> {
+  mediaUrl?: string | null;
+  mediaType?: 'image' | 'video' | 'audio' | 'pdf' | null;
+  mediaName?: string | null;
+  mediaMimeType?: string | null;
+  mediaSize?: number | null;
+  mediaDurationSec?: number | null;
+  replyTo?: { id: string; text: string; senderUid: string } | null;
+  suppressRecipientNotification?: boolean;
+}): Promise<string | null> {
   const sdk = ensureFirebaseAdmin();
-  if (!sdk) return;
+  if (!sdk) return null;
   const db = sdk.firestore();
   const convRef = db.collection('conversations').doc(params.conversationId);
-  await convRef.collection('messages').add({
+  const convSnap = await convRef.get().catch(() => null);
+  const convData = convSnap?.data() ?? {};
+  const blockedMap = (convData.blockedBy as Record<string, unknown> | undefined) ?? {};
+  const recipientBlockedSender =
+    Boolean(params.suppressRecipientNotification) || Boolean(blockedMap[params.recipientUid]);
+
+  const hasMedia = Boolean(params.mediaUrl && params.mediaType);
+  const docRef = await convRef.collection('messages').add({
     senderUid: params.senderUid,
     text: params.text,
-    imageUrl: null,
-    mediaUrl: null,
-    mediaType: null,
-    replyTo: null,
+    imageUrl: hasMedia && params.mediaType === 'image' ? params.mediaUrl : null,
+    mediaUrl: hasMedia ? params.mediaUrl : null,
+    mediaType: hasMedia ? params.mediaType : null,
+    mediaName: hasMedia ? params.mediaName ?? null : null,
+    mediaMimeType: hasMedia ? params.mediaMimeType ?? null : null,
+    mediaSize: hasMedia ? params.mediaSize ?? null : null,
+    mediaDurationSec: hasMedia ? params.mediaDurationSec ?? null : null,
+    replyTo: params.replyTo ?? null,
+    reactions: {},
+    hiddenForUids: recipientBlockedSender ? [params.recipientUid] : [],
     readBy: [params.senderUid],
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   });
-  await convRef.update({
-    lastMessage: params.text,
-    lastMessageAt: admin.firestore.FieldValue.serverTimestamp(),
-    [`unreadCounts.${params.recipientUid}`]: admin.firestore.FieldValue.increment(1),
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-  });
+  const summary =
+    params.text ||
+    (params.mediaType === 'image'
+      ? 'Shared a photo'
+      : params.mediaType === 'video'
+        ? 'Shared a video'
+        : params.mediaType === 'audio'
+          ? 'Voice note'
+          : params.mediaType === 'pdf'
+            ? `Shared a PDF: ${params.mediaName || 'Document.pdf'}`
+            : '');
+
+  if (recipientBlockedSender) {
+    // Store the message silently without alerting or incrementing unread for the blocking recipient
+    await convRef.set(
+      {
+        participantUids: [params.senderUid, params.recipientUid].sort(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  } else {
+    await convRef.set(
+      {
+        participantUids: [params.senderUid, params.recipientUid].sort(),
+        lastMessage: summary,
+        lastMessageAt: admin.firestore.FieldValue.serverTimestamp(),
+        unreadCounts: {
+          [params.recipientUid]: admin.firestore.FieldValue.increment(1),
+        },
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  }
+  return docRef.id;
 }
 
 export async function postAiMessageToConversation(params: {
@@ -277,6 +328,10 @@ export async function postAiMessageToConversation(params: {
   if (!sdk) return;
   const db = sdk.firestore();
   const convRef = db.collection('conversations').doc(params.conversationId);
+  const convSnap = await convRef.get().catch(() => null);
+  const convData = convSnap?.data() ?? {};
+  const blockedMap = (convData.blockedBy as Record<string, unknown> | undefined) ?? {};
+  const recipientBlockedAi = Boolean(blockedMap[params.humanUid]);
 
   const hasImage = Boolean(params.imageUrl);
   await convRef.collection('messages').add({
@@ -288,9 +343,19 @@ export async function postAiMessageToConversation(params: {
     mediaName: hasImage ? params.imageName || 'photo.jpg' : null,
     mediaMimeType: hasImage ? 'image/jpeg' : null,
     replyTo: null,
+    reactions: {},
+    hiddenForUids: recipientBlockedAi ? [params.humanUid] : [],
     readBy: [params.aiUid],
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   });
+
+  if (recipientBlockedAi) {
+    await convRef.update({
+      [`typing.${params.aiUid}`]: false,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return;
+  }
 
   const lastMessageSummary = params.text || (hasImage ? 'Shared a photo' : '');
   await convRef.update({
@@ -300,6 +365,83 @@ export async function postAiMessageToConversation(params: {
     [`unreadCounts.${params.humanUid}`]: admin.firestore.FieldValue.increment(1),
     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
   });
+}
+
+export async function syncConversationBlockState(params: {
+  participantUids: [string, string];
+  blockerUid: string;
+  blocked: boolean;
+}): Promise<void> {
+  const sdk = ensureFirebaseAdmin();
+  if (!sdk) return;
+  const sorted = [...params.participantUids].sort();
+  const conversationId = `${sorted[0]}_${sorted[1]}`;
+  const db = sdk.firestore();
+  const convRef = db.collection('conversations').doc(conversationId);
+  const convSnap = await convRef.get().catch(() => null);
+  if (!convSnap || !convSnap.exists) return;
+
+  if (params.blocked) {
+    await convRef
+      .update({
+        [`blockedBy.${params.blockerUid}`]: admin.firestore.FieldValue.serverTimestamp(),
+        [`unreadCounts.${params.blockerUid}`]: 0,
+        [`typing.${params.blockerUid}`]: false,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      })
+      .catch(() => undefined);
+    return;
+  }
+
+  // Unblocked: remove block marker, unhide messages that arrived during block, and restore latest preview
+  const hiddenSnap = await convRef
+    .collection('messages')
+    .where('hiddenForUids', 'array-contains', params.blockerUid)
+    .get()
+    .catch(() => null);
+
+  if (hiddenSnap && !hiddenSnap.empty) {
+    const batch = db.batch();
+    for (const msgDoc of hiddenSnap.docs) {
+      batch.update(msgDoc.ref, {
+        hiddenForUids: admin.firestore.FieldValue.arrayRemove(params.blockerUid),
+      });
+    }
+    await batch.commit().catch(() => undefined);
+  }
+
+  const latestSnap = await convRef
+    .collection('messages')
+    .orderBy('createdAt', 'desc')
+    .limit(1)
+    .get()
+    .catch(() => null);
+  const latestDoc = latestSnap?.docs[0]?.data();
+  const latestSummary = latestDoc
+    ? String(latestDoc.text || '').trim() ||
+      (latestDoc.mediaType === 'image'
+        ? 'Shared a photo'
+        : latestDoc.mediaType === 'video'
+          ? 'Shared a video'
+          : latestDoc.mediaType === 'audio'
+            ? 'Voice note'
+            : latestDoc.mediaType === 'pdf'
+              ? `Shared a PDF: ${latestDoc.mediaName || 'Document.pdf'}`
+              : '')
+    : null;
+
+  const updatePayload: Record<string, unknown> = {
+    [`blockedBy.${params.blockerUid}`]: admin.firestore.FieldValue.delete(),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  };
+  if (latestSummary) {
+    updatePayload.lastMessage = latestSummary;
+    if (latestDoc?.createdAt) {
+      updatePayload.lastMessageAt = latestDoc.createdAt;
+    }
+  }
+
+  await convRef.update(updatePayload).catch(() => undefined);
 }
 
 export async function saveSharedGoalOnConversation(
@@ -332,10 +474,10 @@ export async function toggleMessageReactionOnConversation(params: {
   messageId: string;
   userUid: string;
   emoji: string;
-}): Promise<Record<string, string[]>> {
+}): Promise<Record<string, string[]> | null> {
   const sdk = ensureFirebaseAdmin();
   if (!sdk) {
-    return {};
+    return null;
   }
   const db = sdk.firestore();
   const convRef = db.collection('conversations').doc(params.conversationId);
@@ -355,25 +497,25 @@ export async function toggleMessageReactionOnConversation(params: {
     const msgData = msgSnap.data() ?? {};
     const rawReactions = (msgData.reactions as Record<string, unknown> | undefined) ?? {};
     const nextReactions: Record<string, string[]> = {};
+    let wasAlreadyOnTargetEmoji = false;
+
     for (const [k, v] of Object.entries(rawReactions)) {
-      if (Array.isArray(v)) {
-        const cleanUids = v.filter((uid): uid is string => typeof uid === 'string');
-        if (cleanUids.length > 0) {
-          nextReactions[k] = cleanUids;
-        }
+      if (!Array.isArray(v)) continue;
+      const cleanUids = Array.from(
+        new Set(v.filter((uid): uid is string => typeof uid === 'string')),
+      );
+      if (k === params.emoji && cleanUids.includes(params.userUid)) {
+        wasAlreadyOnTargetEmoji = true;
+      }
+      // Enforce strictly one emoji reaction per user per message
+      const withoutUser = cleanUids.filter((uid) => uid !== params.userUid);
+      if (withoutUser.length > 0) {
+        nextReactions[k] = withoutUser;
       }
     }
 
-    const existingForEmoji = nextReactions[params.emoji] ?? [];
-    if (existingForEmoji.includes(params.userUid)) {
-      const remaining = existingForEmoji.filter((uid) => uid !== params.userUid);
-      if (remaining.length > 0) {
-        nextReactions[params.emoji] = remaining;
-      } else {
-        delete nextReactions[params.emoji];
-      }
-    } else {
-      nextReactions[params.emoji] = [...existingForEmoji, params.userUid];
+    if (!wasAlreadyOnTargetEmoji) {
+      nextReactions[params.emoji] = [...(nextReactions[params.emoji] ?? []), params.userUid];
     }
 
     tx.update(msgRef, { reactions: nextReactions });

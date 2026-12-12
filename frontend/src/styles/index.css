@@ -2,55 +2,48 @@
 @tailwind components;
 @tailwind utilities;
 
-@layer base {
-  :root {
-    --bg-primary: #f8f7fc;
-    --bg-surface: rgba(255, 255, 255, 0.78);
-    --text-primary: #10111a;
-    --text-muted: #5a5b70;
-    --accent: #7c5dfa;
-  }
-
-  .dark {
-    --bg-primary: #10111a;
-    --bg-surface: rgba(22, 24, 38, 0.72);
-    --text-primary: #f4efff;
-    --text-muted: #85869c;
-    --accent: #b9a4fa;
-  }
-
-  html {
-    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
-    scroll-behavior: smooth;
-  }
-
-  body {
-    background-color: var(--bg-primary);
-    color: var(--text-primary);
-    overflow-x: hidden;
-  }
+:root {
+  --bg-primary:#fffbf5; --bg-surface:#fffefd; --text-primary:#202527; --text-muted:#53514f;
+  --accent:#d34428; --line:#e6dbcd; --tint:#f8f0e6; --serif:"Times New Roman", Times, serif;
+  --shadow:0 12px 38px -16px #54301725;
 }
-
-.glass-panel {
-  background: var(--bg-surface);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+.dark {
+  color-scheme:dark; --bg-primary:#151d29; --bg-surface:#1f2a39; --text-primary:#fff7ea;
+  --text-muted:#c2c9d0; --line:#3b4959; --tint:#1a2533; --accent:#ff997c; --shadow:0 10px 42px -16px #0007;
 }
-
-.pb-safe {
-  padding-bottom: max(1rem, env(safe-area-inset-bottom));
-}
-
-.pt-safe {
-  padding-top: max(0.75rem, env(safe-area-inset-top));
-}
-
+html { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; scroll-behavior:smooth; }
+body { background:var(--bg-primary); color:var(--text-primary); }
+button:disabled { cursor:not-allowed; }
+:focus-visible { outline:3px solid var(--accent); outline-offset:3px; }
+::selection { background:#ffb79d; color:#202527; }
+.wordmark { font-size:28px; line-height:1; letter-spacing:-.055em; font-weight:720; display:inline-flex; align-items:center; gap:.2em; color:var(--text-primary); }
+.wordmark img { width:1.5em; }
+.wordmark-sm { font-size:21px; }
+.wordmark-lg { font-size:32px; }
+.action,.outline-action { display:inline-flex; align-items:center; justify-content:center; min-height:46px; border-radius:999px; gap:14px; padding:0 22px; font-size:15px; font-weight:600; transition:transform .2s,background .2s; }
+.action { background:#d74729; color:white; box-shadow:0 5px 13px #a736181f; }
+.action:not(:disabled):hover { transform:translateY(-2px); background:#c3381b; }
+.action svg { transition:transform .2s; }
+.action:hover svg { transform:translateX(3px); }
+.action:disabled { opacity:.53; }
+.outline-action { border:1px solid var(--line); color:var(--text-primary); }
+.outline-action:hover { background:var(--tint); }
+.glass-panel,.paper,.ice-chat-shell { background:var(--bg-surface); box-shadow:var(--shadow); }
+.paper { border:1px solid var(--line); border-radius:24px; padding:clamp(20px,4vw,38px); }
+.modal-veil { display:flex; position:fixed; z-index:70; inset:0; background:#11192480; backdrop-filter:blur(6px); padding:16px; overflow:auto; }
+.modal-sheet { position:relative; width:100%; max-width:465px; margin:auto; text-align:left; }
+.modal-sheet h2,.page-title { font:normal 36px/1.12 var(--serif); letter-spacing:-.04em; margin:16px 0 10px; }
+.modal-sheet p,.muted { color:var(--text-muted); line-height:1.6; }
+.modal-sheet .action { margin-top:20px; }
+.close-x { position:absolute; top:15px; right:15px; padding:7px; }
+.ice-chat-shell { border-color:var(--line); }
+.ice-chat-feed { background:var(--tint); }
+.ice-bubble-mine,.ice-bubble-other { box-shadow:0 2px 5px #1810100a; }
+.ice-bubble-mine { background:#334e51; color:#fff; }
+.ice-bubble-other { background:var(--bg-surface); color:var(--text-primary); }
+.pb-safe { padding-bottom:max(.7rem,env(safe-area-inset-bottom)); }
+.pt-safe { padding-top:env(safe-area-inset-top); }
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-  }
+  html { scroll-behavior:auto; }
+  *,*::before,*::after { animation-duration:.01ms!important; animation-iteration-count:1!important; transition-duration:.01ms!important; }
 }

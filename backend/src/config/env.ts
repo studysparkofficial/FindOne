@@ -37,6 +37,13 @@ const envSchema = z.object({
   GCS_BUCKET: z.string().optional().default(''),
   GCS_PUBLIC_BASE_URL: z.string().optional().default(''),
 
+  AWS_ACCESS_KEY_ID: z.string().optional().default(''),
+  AWS_SECRET_ACCESS_KEY: z.string().optional().default(''),
+  AWS_REGION: z.string().optional().default(''),
+  AWS_S3_BUCKET: z.string().optional().default(''),
+  AWS_S3_ENDPOINT: z.string().optional().default(''),
+  AWS_S3_PUBLIC_BASE_URL: z.string().optional().default(''),
+
   RAZORPAY_KEY_ID: z.string().optional().default(''),
   RAZORPAY_KEY_SECRET: z.string().optional().default(''),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional().default(''),

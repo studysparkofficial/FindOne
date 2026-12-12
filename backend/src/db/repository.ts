@@ -81,6 +81,9 @@ export interface UpsertProfileInput {
 }
 
 export interface ConnectionWithProfile extends ConnectionRequestRecord {
+  blockedByMe?: boolean;
+  blockedByMeAt?: string | null;
+  blockedByOther?: boolean;
   otherUser: {
     userId: string;
     firebaseUid: string;
@@ -1321,6 +1324,47 @@ export async function isBlockedPair(userA: string, userB: string): Promise<boole
   return (res.rowCount ?? 0) > 0;
 }
 
+export async function getBlockDirectionForPair(
+  userId: string,
+  otherUserId: string,
+): Promise<{
+  blockedByMe: boolean;
+  blockedByMeAt: string | null;
+  blockedByOther: boolean;
+}> {
+  const pool = getPool();
+  if (!pool) {
+    const blockedByMeAt = mem.blocks.get(userId)?.get(otherUserId) ?? null;
+    const blockedByOther = Boolean(mem.blocks.get(otherUserId)?.has(userId));
+    return {
+      blockedByMe: Boolean(blockedByMeAt),
+      blockedByMeAt,
+      blockedByOther,
+    };
+  }
+  const res = await pool.query(
+    `SELECT blocker_id, created_at
+     FROM blocks
+     WHERE (blocker_id = $1 AND blocked_id = $2)
+        OR (blocker_id = $2 AND blocked_id = $1)`,
+    [userId, otherUserId],
+  );
+  let blockedByMeAt: string | null = null;
+  let blockedByOther = false;
+  for (const row of res.rows) {
+    if (row.blocker_id === userId) {
+      blockedByMeAt = row.created_at instanceof Date ? row.created_at.toISOString() : new Date().toISOString();
+    } else if (row.blocker_id === otherUserId) {
+      blockedByOther = true;
+    }
+  }
+  return {
+    blockedByMe: Boolean(blockedByMeAt),
+    blockedByMeAt,
+    blockedByOther,
+  };
+}
+
 export async function createConnectionRequest(params: {
   senderId: string;
   recipientId: string;
@@ -1450,11 +1494,13 @@ export async function listConnectionsForUser(userId: string): Promise<Connection
       if (r.senderId !== userId && r.recipientId !== userId) continue;
       if (r.status === 'withdrawn' || r.status === 'declined') continue;
       const otherId = r.senderId === userId ? r.recipientId : r.senderId;
-      if (await isBlockedPair(userId, otherId)) continue;
+      const blockDir = await getBlockDirectionForPair(userId, otherId);
+      if (r.status === 'pending' && (blockDir.blockedByMe || blockDir.blockedByOther)) continue;
       const otherUser = mem.users.get(otherId);
       const otherProfile = mem.profiles.get(otherId);
       if (!otherUser || !otherProfile) continue;
       const isAi = otherUser.firebaseUid.startsWith('ai-persona-');
+      const isAnyBlocked = blockDir.blockedByMe || blockDir.blockedByOther;
       const loc = formatPublicLocation({
         country: otherProfile.country,
         state: otherProfile.state,
@@ -1463,6 +1509,9 @@ export async function listConnectionsForUser(userId: string): Promise<Connection
       });
       out.push({
         ...r,
+        blockedByMe: blockDir.blockedByMe,
+        blockedByMeAt: blockDir.blockedByMeAt,
+        blockedByOther: blockDir.blockedByOther,
         otherUser: {
           userId: otherId,
           firebaseUid: otherUser.firebaseUid,
@@ -1485,8 +1534,11 @@ export async function listConnectionsForUser(userId: string): Promise<Connection
           commitmentLevel: otherProfile.commitmentLevel,
           availability: otherProfile.availability,
           profilePrompts: otherProfile.profilePrompts ?? [],
-          activeToday: !isAi && (isWithin24Hours(otherUser.updatedAt) || isWithin24Hours(otherProfile.updatedAt)),
-          showOnlineStatus: otherProfile.showOnlineStatus,
+          activeToday:
+            !isAi &&
+            !isAnyBlocked &&
+            (isWithin24Hours(otherUser.updatedAt) || isWithin24Hours(otherProfile.updatedAt)),
+          showOnlineStatus: !isAnyBlocked && otherProfile.showOnlineStatus,
         },
       });
     }
@@ -1504,16 +1556,18 @@ export async function listConnectionsForUser(userId: string): Promise<Connection
             GREATEST(u.updated_at, p.updated_at) AS other_last_active_at,
             p.display_name, p.avatar_url, p.avatar_type, p.goals_text,
             p.experience_text, p.interests, p.connection_preferences,
-            p.commitment_level, p.availability, p.profile_prompts, p.show_online_status
+            p.commitment_level, p.availability, p.profile_prompts, p.show_online_status,
+            b_me.created_at AS blocked_by_me_at,
+            (b_other.blocker_id IS NOT NULL) AS blocked_by_other
      FROM connection_requests cr
      JOIN users u ON u.id = CASE WHEN cr.sender_id = $1 THEN cr.recipient_id ELSE cr.sender_id END
      JOIN profiles p ON p.user_id = u.id
+     LEFT JOIN blocks b_me ON b_me.blocker_id = $1 AND b_me.blocked_id = u.id
+     LEFT JOIN blocks b_other ON b_other.blocker_id = u.id AND b_other.blocked_id = $1
      WHERE (cr.sender_id = $1 OR cr.recipient_id = $1)
-       AND cr.status IN ('pending', 'accepted')
-       AND NOT EXISTS (
-         SELECT 1 FROM blocks b
-         WHERE (b.blocker_id = $1 AND b.blocked_id = u.id)
-            OR (b.blocker_id = u.id AND b.blocked_id = $1)
+       AND (
+         cr.status = 'accepted'
+         OR (cr.status = 'pending' AND b_me.blocker_id IS NULL AND b_other.blocker_id IS NULL)
        )
      ORDER BY cr.updated_at DESC`,
     [userId],
@@ -1521,6 +1575,11 @@ export async function listConnectionsForUser(userId: string): Promise<Connection
 
   return res.rows.map((r) => {
     const isAi = String(r.other_firebase_uid || '').startsWith('ai-persona-');
+    const blockedByMeAt =
+      r.blocked_by_me_at instanceof Date ? r.blocked_by_me_at.toISOString() : null;
+    const blockedByMe = Boolean(blockedByMeAt);
+    const blockedByOther = Boolean(r.blocked_by_other);
+    const isAnyBlocked = blockedByMe || blockedByOther;
     const loc = formatPublicLocation({
       country: r.country,
       state: r.state,
@@ -1536,6 +1595,9 @@ export async function listConnectionsForUser(userId: string): Promise<Connection
       conversationId: r.conversation_id,
       createdAt: r.created_at.toISOString(),
       updatedAt: r.updated_at.toISOString(),
+      blockedByMe,
+      blockedByMeAt,
+      blockedByOther,
       otherUser: {
         userId: r.other_user_id,
         firebaseUid: r.other_firebase_uid,
@@ -1555,8 +1617,8 @@ export async function listConnectionsForUser(userId: string): Promise<Connection
         commitmentLevel: r.commitment_level ?? 'unspecified',
         availability: r.availability ?? 'unspecified',
         profilePrompts: parseProfilePromptsJson(r.profile_prompts),
-        activeToday: !isAi && isWithin24Hours(r.other_last_active_at),
-        showOnlineStatus: r.show_online_status,
+        activeToday: !isAi && !isAnyBlocked && isWithin24Hours(r.other_last_active_at),
+        showOnlineStatus: !isAnyBlocked && r.show_online_status,
       },
     };
   });

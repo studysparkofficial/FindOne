@@ -26,12 +26,11 @@ describe('Express API pipeline endpoints', () => {
     }
   });
 
-  it('serves health, location, billing status, and protected 401 endpoints cleanly without 403', async () => {
-    const [healthRes, locRes, countriesRes, billingRes, meRes, connRes] = await Promise.all([
+  it('serves health, location, and protected 401 endpoints cleanly without 403', async () => {
+    const [healthRes, locRes, countriesRes, meRes, connRes] = await Promise.all([
       fetch(`${baseUrl}/api/health`),
       fetch(`${baseUrl}/api/location/detect`),
       fetch(`${baseUrl}/api/location/countries`),
-      fetch(`${baseUrl}/api/billing/status`),
       fetch(`${baseUrl}/api/profile/me`),
       fetch(`${baseUrl}/api/connections`),
     ]);
@@ -42,11 +41,6 @@ describe('Express API pipeline endpoints', () => {
 
     expect(locRes.status).toBe(200);
     expect(countriesRes.status).toBe(200);
-
-    expect(billingRes.status).toBe(200);
-    const billing = (await billingRes.json()) as { plans: unknown[] };
-    expect(Array.isArray(billing.plans)).toBe(true);
-    expect(billing.plans.length).toBeGreaterThanOrEqual(2);
 
     // Unauthenticated protected endpoints should return 401 JSON (never 403)
     expect(meRes.status).toBe(401);
@@ -116,4 +110,10 @@ describe('Express API pipeline endpoints', () => {
     const body = (await res.json()) as { error: string };
     expect(body.error).toContain('goals');
   });
+
+  /* Billing endpoints temporarily commented out
+  it('returns Winter & Christmas billing plans and evaluates promo codes server-side', async () => {
+    ...
+  });
+  */
 });

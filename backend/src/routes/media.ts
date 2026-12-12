@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import express, { Router } from 'express';
 import { z } from 'zod';
@@ -9,6 +10,7 @@ import {
   CHAT_MEDIA_MIME_TYPES,
   completeChunkedUpload,
   createPresignedMediaUpload,
+  ensureBrowserPlayableVideoCompat,
   getGcsBucketName,
   getStorageClient,
   initChunkedUpload,
@@ -17,15 +19,24 @@ import {
   uploadMediaBuffer,
   writeUploadChunk,
 } from '../services/gcs.js';
+import { getS3Object, headS3Object, isS3Configured } from '../services/s3.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PERSONA_MEDIA_DIR = path.resolve(__dirname, '../../assets/persona-images');
 
 export const mediaRouter = Router();
 
-const SAFE_FILE_ID_REGEX = /^[0-9a-f-]{36}\.(jpg|png|webp|gif|mp4|webm|mov|ogg|m4a|mp3|wav|pdf)$/i;
+const SAFE_FILE_ID_REGEX = /^[0-9a-f-]{36}\.(jpg|png|webp|gif|avif|bmp|mp4|webm|mov|ogg|m4a|aac|mp3|wav|pdf)$/i;
 const SAFE_PERSONA_IMAGE_REGEX = /^[a-z0-9_]+\.jpg$/i;
-const SAFE_GCS_KEY_REGEX = /^(avatars|chat)\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(jpg|png|webp|gif|mp4|webm|mov|ogg|m4a|mp3|wav|pdf)$/i;
+const SAFE_GCS_KEY_REGEX = /^(avatars|chat)\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(jpg|png|webp|gif|avif|bmp|mp4|webm|mov|ogg|m4a|aac|mp3|wav|pdf)$/i;
+
+function safeDecodePathParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return '';
+  }
+}
 
 mediaRouter.get('/persona/:fileName', (req, res) => {
   const fileName = String(req.params.fileName || '');
@@ -51,11 +62,14 @@ const EXT_CONTENT_TYPES: Record<string, string> = {
   png: 'image/png',
   webp: 'image/webp',
   gif: 'image/gif',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
   mp4: 'video/mp4',
   webm: 'video/webm',
   mov: 'video/mp4',
   ogg: 'audio/ogg',
   m4a: 'audio/mp4',
+  aac: 'audio/aac',
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
   pdf: 'application/pdf',
@@ -69,29 +83,21 @@ function resolvePlayableContentType(fileNameOrKey: string, fallbackType?: string
   return fallbackType || EXT_CONTENT_TYPES[ext] || 'application/octet-stream';
 }
 
-mediaRouter.get('/files/:fileId', async (req, res) => {
-  const fileId = String(req.params.fileId || '');
-  if (!SAFE_FILE_ID_REGEX.test(fileId)) {
-    res.status(400).json({ error: 'Invalid media identifier' });
-    return;
-  }
-
-  const filePath = resolveLocalMediaPath(fileId);
-  if (!filePath) {
-    res.status(404).json({ error: 'Media file not found' });
-    return;
-  }
-
+async function streamLocalFileWithRanges(
+  req: express.Request,
+  res: express.Response,
+  filePath: string,
+  fileIdForMime: string,
+): Promise<boolean> {
   let stat;
   try {
     stat = await fs.promises.stat(filePath);
   } catch {
-    res.status(404).json({ error: 'Media file not found' });
-    return;
+    return false;
   }
 
   const totalSize = stat.size;
-  const contentType = resolvePlayableContentType(fileId);
+  const contentType = resolvePlayableContentType(fileIdForMime);
 
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.setHeader('Content-Disposition', 'inline');
@@ -116,7 +122,7 @@ mediaRouter.get('/files/:fileId', async (req, res) => {
         res.status(416);
         res.setHeader('Content-Range', `bytes */${totalSize}`);
         res.end();
-        return;
+        return true;
       }
 
       res.status(206);
@@ -125,7 +131,7 @@ mediaRouter.get('/files/:fileId', async (req, res) => {
 
       if (req.method === 'HEAD') {
         res.end();
-        return;
+        return true;
       }
 
       const stream = fs.createReadStream(filePath, { start, end });
@@ -135,14 +141,14 @@ mediaRouter.get('/files/:fileId', async (req, res) => {
         else res.end();
       });
       stream.pipe(res);
-      return;
+      return true;
     }
   }
 
   res.setHeader('Content-Length', String(totalSize));
   if (req.method === 'HEAD') {
     res.end();
-    return;
+    return true;
   }
 
   const stream = fs.createReadStream(filePath);
@@ -152,24 +158,101 @@ mediaRouter.get('/files/:fileId', async (req, res) => {
     else res.end();
   });
   stream.pipe(res);
+  return true;
+}
+
+function isVideoCompatRequested(req: express.Request, fileOrKey: string): boolean {
+  const compat = String(req.query.compat || '');
+  return (compat === '1' || compat === '2') && /\.(mp4|webm|mov)$/i.test(fileOrKey);
+}
+
+mediaRouter.get('/files/:fileId', async (req, res) => {
+  const fileId = String(req.params.fileId || '');
+  if (!SAFE_FILE_ID_REGEX.test(fileId)) {
+    res.status(400).json({ error: 'Invalid media identifier' });
+    return;
+  }
+
+  const filePath = resolveLocalMediaPath(fileId);
+  if (!filePath) {
+    res.status(404).json({ error: 'Media file not found' });
+    return;
+  }
+
+  if (isVideoCompatRequested(req, fileId)) {
+    const compatPath = await ensureBrowserPlayableVideoCompat({
+      cacheKey: `v2:local:${fileId}`,
+      downloadToFile: async (destPath) => {
+        await fs.promises.copyFile(filePath, destPath);
+        return true;
+      },
+    });
+    if (compatPath && (await streamLocalFileWithRanges(req, res, compatPath, 'compat.mp4'))) {
+      return;
+    }
+  }
+
+  if (!(await streamLocalFileWithRanges(req, res, filePath, fileId))) {
+    res.status(404).json({ error: 'Media file not found' });
+  }
 });
 
 mediaRouter.get('/gcs/*', async (req, res) => {
-  const key = req.path.startsWith('/gcs/') ? decodeURIComponent(req.path.slice(5)) : '';
+  const key = req.path.startsWith('/gcs/') ? safeDecodePathParam(req.path.slice(5)) : '';
   if (!SAFE_GCS_KEY_REGEX.test(key)) {
     res.status(400).json({ error: 'Invalid GCS media key' });
     return;
   }
 
+  const fallbackLocal = async () => {
+    const baseName = path.basename(key);
+    const localPath = SAFE_FILE_ID_REGEX.test(baseName) ? resolveLocalMediaPath(baseName) : null;
+    if (localPath && isVideoCompatRequested(req, baseName)) {
+      const compatPath = await ensureBrowserPlayableVideoCompat({
+        cacheKey: `v2:local:${baseName}`,
+        downloadToFile: async (destPath) => {
+          await fs.promises.copyFile(localPath, destPath);
+          return true;
+        },
+      });
+      if (compatPath && (await streamLocalFileWithRanges(req, res, compatPath, 'compat.mp4'))) {
+        return true;
+      }
+    }
+    if (localPath && (await streamLocalFileWithRanges(req, res, localPath, baseName))) {
+      return true;
+    }
+    return false;
+  };
+
   const storage = getStorageClient();
   const bucketName = getGcsBucketName();
   if (!storage || !bucketName) {
-    res.status(404).json({ error: 'Google Cloud Storage not configured' });
+    if (!(await fallbackLocal())) {
+      res.status(404).json({ error: 'Google Cloud Storage not configured' });
+    }
     return;
   }
 
   try {
     const file = storage.bucket(bucketName).file(key);
+    if (isVideoCompatRequested(req, key)) {
+      const compatPath = await ensureBrowserPlayableVideoCompat({
+        cacheKey: `v2:gcs:${bucketName}:${key}`,
+        downloadToFile: async (destPath) => {
+          try {
+            await file.download({ destination: destPath });
+            return true;
+          } catch {
+            return false;
+          }
+        },
+      });
+      if (compatPath && (await streamLocalFileWithRanges(req, res, compatPath, 'compat.mp4'))) {
+        return;
+      }
+    }
+
     const [metadata] = await file.getMetadata();
     const totalSize = Number(metadata.size || 0);
     const contentType = resolvePlayableContentType(key, metadata.contentType);
@@ -228,7 +311,122 @@ mediaRouter.get('/gcs/*', async (req, res) => {
     });
     gcsStream.pipe(res);
   } catch {
-    res.status(404).json({ error: 'Media object not found' });
+    if (!(await fallbackLocal())) {
+      res.status(404).json({ error: 'Media object not found' });
+    }
+  }
+});
+
+mediaRouter.get('/s3/*', async (req, res) => {
+  const key = req.path.startsWith('/s3/') ? safeDecodePathParam(req.path.slice(4)) : '';
+  if (!SAFE_GCS_KEY_REGEX.test(key)) {
+    res.status(400).json({ error: 'Invalid S3 media key' });
+    return;
+  }
+
+  const fallbackLocal = async () => {
+    const baseName = path.basename(key);
+    const localPath = SAFE_FILE_ID_REGEX.test(baseName) ? resolveLocalMediaPath(baseName) : null;
+    if (localPath && isVideoCompatRequested(req, baseName)) {
+      const compatPath = await ensureBrowserPlayableVideoCompat({
+        cacheKey: `v2:local:${baseName}`,
+        downloadToFile: async (destPath) => {
+          await fs.promises.copyFile(localPath, destPath);
+          return true;
+        },
+      });
+      if (compatPath && (await streamLocalFileWithRanges(req, res, compatPath, 'compat.mp4'))) {
+        return true;
+      }
+    }
+    if (localPath && (await streamLocalFileWithRanges(req, res, localPath, baseName))) {
+      return true;
+    }
+    return false;
+  };
+
+  if (!isS3Configured()) {
+    if (!(await fallbackLocal())) {
+      res.status(404).json({ error: 'AWS S3 is not configured' });
+    }
+    return;
+  }
+
+  try {
+    if (isVideoCompatRequested(req, key)) {
+      const compatPath = await ensureBrowserPlayableVideoCompat({
+        cacheKey: `v2:s3:${key}`,
+        downloadToFile: async (destPath) => {
+          try {
+            const obj = await getS3Object(key);
+            if (!obj) return false;
+            await pipeline(obj.body, fs.createWriteStream(destPath));
+            return true;
+          } catch {
+            return false;
+          }
+        },
+      });
+      if (compatPath && (await streamLocalFileWithRanges(req, res, compatPath, 'compat.mp4'))) {
+        return;
+      }
+    }
+
+    if (req.method === 'HEAD') {
+      const head = await headS3Object(key);
+      if (!head) {
+        if (!(await fallbackLocal())) {
+          res.status(404).json({ error: 'Media object not found' });
+        }
+        return;
+      }
+      const contentType = resolvePlayableContentType(key, head.contentType);
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', contentType);
+      if (head.contentLength > 0) {
+        res.setHeader('Content-Length', String(head.contentLength));
+      }
+      res.end();
+      return;
+    }
+
+    const rawRange = req.headers.range?.trim();
+    const safeRange = rawRange && /^bytes=\d*-\d*$/i.test(rawRange) ? rawRange : undefined;
+    const obj = await getS3Object(key, safeRange);
+    if (!obj) {
+      if (!(await fallbackLocal())) {
+        res.status(404).json({ error: 'Media object not found' });
+      }
+      return;
+    }
+
+    const contentType = resolvePlayableContentType(key, obj.contentType);
+    res.status(obj.statusCode);
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', contentType);
+    if (obj.contentRange) {
+      res.setHeader('Content-Range', obj.contentRange);
+    }
+    if (typeof obj.contentLength === 'number') {
+      res.setHeader('Content-Length', String(obj.contentLength));
+    }
+
+    res.on('close', () => obj.body.destroy());
+    obj.body.on('error', () => {
+      if (!res.headersSent) res.status(404).end();
+      else res.end();
+    });
+    obj.body.pipe(res);
+  } catch {
+    if (!(await fallbackLocal())) {
+      res.status(404).json({ error: 'Media object not found' });
+    }
   }
 });
 
@@ -236,14 +434,17 @@ mediaRouter.use(requireAuth);
 
 const allowedChatTypes = Array.from(CHAT_MEDIA_MIME_TYPES.keys()) as [string, ...string[]];
 
-const chatUploadSchema = z.object({
-  contentType: z.enum(allowedChatTypes),
+export const normalizeContentType = (value: unknown) =>
+  typeof value === 'string' ? value.split(';')[0].trim().toLowerCase() : value;
+
+export const chatUploadSchema = z.object({
+  contentType: z.preprocess(normalizeContentType, z.enum(allowedChatTypes)),
   contentLength: z.number().int().positive().max(MAX_CHAT_MEDIA_BYTES),
 });
 
-const chunkInitSchema = z.object({
+export const chunkInitSchema = z.object({
   folder: z.enum(['avatars', 'chat']).default('chat'),
-  contentType: z.enum(allowedChatTypes),
+  contentType: z.preprocess(normalizeContentType, z.enum(allowedChatTypes)),
   totalSize: z.number().int().positive().max(MAX_CHAT_MEDIA_BYTES),
   totalChunks: z.number().int().min(1).max(2000),
 });
@@ -264,7 +465,7 @@ mediaRouter.post('/chat-upload-url', async (req: AuthenticatedRequest, res) => {
     });
     if (!signed) {
       res.status(503).json({
-        error: 'Google Cloud Storage is not configured on the server.',
+        error: 'Cloud object storage is not configured on the server.',
       });
       return;
     }
@@ -358,7 +559,7 @@ mediaRouter.post(
 
     if (!CHAT_MEDIA_MIME_TYPES.has(rawType)) {
       res.status(400).json({
-        error: 'Unsupported file type. Allowed: JPEG, PNG, WebP, GIF, MP4, WebM, MOV, OGG, M4A, MP3, WAV, PDF.',
+        error: 'Unsupported file type. Allowed: JPEG, PNG, WebP, GIF, MP4, WebM, MOV, OGG, M4A, AAC, MP3, WAV, PDF.',
       });
       return;
     }

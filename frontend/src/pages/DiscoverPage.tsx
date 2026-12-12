@@ -5,9 +5,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Compass,
-  Crown,
   HeartHandshake,
-  Lock,
   MapPin,
   MessageSquareQuote,
   RotateCcw,
@@ -16,6 +14,9 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { previewMode } from '../services/firebase';
+import { SampleConversation } from '../components/SampleConversation';
+import { hasBasics } from './OnboardingPage';
 import { AppShell } from '../components/AppShell';
 import { AuthModal } from '../components/AuthModal';
 import { GeneratedAvatar } from '../components/GeneratedAvatar';
@@ -64,7 +65,6 @@ export function DiscoverPage() {
     pendingMatch,
     setPendingMatch,
     syncOnboardingToProfile,
-    entitlement,
     setEntitlement,
     detectedLocation,
   } = useAuth();
@@ -81,9 +81,23 @@ export function DiscoverPage() {
   } | null;
   const hasRouteInitialMatch = Boolean(locationState && 'initialMatch' in locationState);
   const stateMatch = locationState?.initialMatch;
+  useEffect(() => {
+    // Consume the match once so going back or refreshing cannot restore a skipped profile.
+    if (hasRouteInitialMatch) navigate('/discover',{replace:true,state:null});
+  },[hasRouteInitialMatch,navigate]);
+  const [practiceOpen, setPracticeOpen] = useState(false);
+  const [storedFilters] = useState<DiscoverFilters>(() => {
+    if(hasRouteInitialMatch) return {};
+    const lookingFor = new URLSearchParams(location.search).get('lookingFor');
+    return lookingFor ? {lookingFor} : {};
+  });
+  const canSearch = !!profile || (hasBasics(onboardingDraft) && onboardingDraft.goalsText.trim().length>=10);
+  useEffect(() => {
+    if (!loadingAuth && !canSearch) navigate('/onboarding', {replace:true});
+  },[canSearch,loadingAuth,navigate]);
 
   const [match, setMatch] = useState<MatchProfile | null>(
-    hasRouteInitialMatch ? (stateMatch ?? null) : (pendingMatch ?? null),
+    storedFilters.lookingFor ? null : hasRouteInitialMatch ? (stateMatch ?? null) : (pendingMatch ?? null),
   );
   const [skippedRealCount, setSkippedRealCount] = useState<number>(
     locationState?.initialMeta?.skippedRealCount ?? 0,
@@ -92,22 +106,18 @@ export function DiscoverPage() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
   const [introMessage, setIntroMessage] = useState('');
-  const [consentChecked, setConsentChecked] = useState(true);
+  const [consentChecked, setConsentChecked] = useState(false);
   const [sending, setSending] = useState(false);
   const [sentSuccess, setSentSuccess] = useState<string | null>(null);
   const [acceptedConv, setAcceptedConv] = useState<{ conversationId: string; name: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
-  const [upgradePrompt, setUpgradePrompt] = useState<{ message: string; teaserCount: number } | null>(
-    null,
-  );
 
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [filters, setFilters] = useState<DiscoverFilters>({});
+  const [filters, setFilters] = useState<DiscoverFilters>(storedFilters);
   const [draftFilters, setDraftFilters] = useState<DiscoverFilters>({});
   const [resettingSkipped, setResettingSkipped] = useState(false);
 
-  const canUsePremiumFilters = entitlement?.canUsePremiumFilters ?? true;
   const draftStates = useMemo(
     () => getStatesForCountry(draftFilters.country),
     [draftFilters.country],
@@ -142,7 +152,7 @@ export function DiscoverPage() {
     filtersRef.current = filters;
   }, [filters]);
 
-  const initialFetchDoneRef = useRef<boolean>(hasRouteInitialMatch || Boolean(pendingMatch));
+  const initialFetchDoneRef = useRef<boolean>(!storedFilters.lookingFor && (hasRouteInitialMatch || Boolean(pendingMatch)));
   const activeRequestIdRef = useRef<number>(0);
 
   const loadNextMatch = useCallback(
@@ -151,9 +161,10 @@ export function DiscoverPage() {
       options?: { nextFilters?: DiscoverFilters; clearExcluded?: boolean; includeAi?: boolean },
     ) => {
       const requestId = ++activeRequestIdRef.current;
+      window.scrollTo({top:0,behavior:'instant'});
+      setIntroMessage('');
       setLoading(true);
       setError(null);
-      setUpgradePrompt(null);
       setSentSuccess(null);
       setAcceptedConv(null);
       try {
@@ -173,17 +184,6 @@ export function DiscoverPage() {
         if (res.entitlement) {
           setEntitlement(res.entitlement);
         }
-        if (res.upgradeRequired || res.code === 'PLUS_REQUIRED') {
-          setMatch(null);
-          setPendingMatch(null);
-          setUpgradePrompt({
-            message:
-              res.error ||
-              'Your 3-day Free Explorer Trial has ended. Upgrade to FindOne Plus to filter by gender, country, or state.',
-            teaserCount: res.teaserCount ?? 0,
-          });
-          return;
-        }
         setMatch(res.match);
         setPendingMatch(res.match);
         if (typeof res.skippedRealCount === 'number') {
@@ -191,18 +191,11 @@ export function DiscoverPage() {
         }
       } catch (err) {
         if (requestId !== activeRequestIdRef.current) return;
-        if (err instanceof ApiRequestError && err.code === 'PLUS_REQUIRED') {
-          if (err.entitlement) {
-            setEntitlement(err.entitlement);
-          }
-          setMatch(null);
-          setPendingMatch(null);
-          setUpgradePrompt({
-            message: err.message,
-            teaserCount: err.teaserCount ?? 0,
-          });
-          return;
+        if (err instanceof ApiRequestError && err.entitlement) {
+          setEntitlement(err.entitlement);
         }
+        setMatch(null);
+        setPendingMatch(null);
         const raw = err instanceof Error ? err.message : '';
         if (/RESOURCE_EXHAUSTED|quota|rate.?limit|429|generativelanguage|openai|api key/i.test(raw)) {
           setMatch(null);
@@ -220,7 +213,7 @@ export function DiscoverPage() {
   );
 
   useEffect(() => {
-    if (loadingAuth) return;
+    if (loadingAuth || !canSearch) return;
     if (initialFetchDoneRef.current) return;
 
     if (onboardingDraft.goalsText.trim() || profile?.goalsText.trim()) {
@@ -229,13 +222,14 @@ export function DiscoverPage() {
     } else {
       setLoading(false);
     }
-  }, [loadNextMatch, loadingAuth, onboardingDraft.goalsText, profile?.goalsText]);
+  }, [canSearch, loadNextMatch, loadingAuth, onboardingDraft.goalsText, profile?.goalsText]);
 
   const handleDiscoverAnother = async () => {
     if (!match || loading) return;
     const currentId = match.userId;
     addSkippedId(currentId);
     setPendingMatch(null);
+    setLoading(true);
     await skipMatch(currentId).catch(() => undefined);
     await loadNextMatch(currentId);
   };
@@ -276,8 +270,13 @@ export function DiscoverPage() {
     if (!match) return;
     setModalError(null);
     setPendingMatch(match);
+    setIntroMessage('');
     if (prefillPrompt) {
       setIntroMessage(`Loved your prompt "${prefillPrompt.question}" — `);
+    }
+    if (previewMode) {
+      setPracticeOpen(true);
+      return;
     }
     if (!firebaseUser) {
       setAuthModalOpen(true);
@@ -286,9 +285,9 @@ export function DiscoverPage() {
     setConnectModalOpen(true);
   };
 
-  const handleAuthSuccess = async () => {
+  const handleAuthSuccess = () => {
     setAuthModalOpen(false);
-    await syncOnboardingToProfile(true);
+    // Save a new profile only after the user reviews visibility and sends.
     setConnectModalOpen(true);
   };
 
@@ -322,21 +321,6 @@ export function DiscoverPage() {
     }
   };
 
-  const handleClearPremiumFilters = () => {
-    const remaining: DiscoverFilters = {
-      ...filters,
-      gender: undefined,
-      country: undefined,
-      state: undefined,
-    };
-    setDraftFilters(remaining);
-    setFilters(remaining);
-    filtersRef.current = remaining;
-    setUpgradePrompt(null);
-    setPendingMatch(null);
-    void loadNextMatch(undefined, { nextFilters: remaining });
-  };
-
   const matchLocation = [match?.state, match?.country].filter(Boolean).join(', ');
 
   const metaItems: string[] = [];
@@ -362,24 +346,12 @@ export function DiscoverPage() {
   return (
     <AppShell>
       <div className="mx-auto max-w-2xl px-4 py-6 sm:px-6 sm:py-10">
-        {firebaseUser && entitlement && !entitlement.isPlusActive && (
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#B9A4FA]/20 bg-[#B9A4FA]/10 px-4 py-2.5 text-xs">
-            <span className="text-[#10111A] dark:text-[#F4EFFF]">
-              {entitlement.isTrialActive
-                ? `Explorer Trial · ${entitlement.trialDaysRemaining}d left for Gender, Country & State filters`
-                : 'Free Explorer · Core goal matching is free. Unlock Gender & Location filters with Plus.'}
-            </span>
-            <button
-              type="button"
-              onClick={() => navigate('/plus')}
-              className="inline-flex items-center gap-1 font-semibold text-[#7C5DFA] hover:underline dark:text-[#D5C9FC]"
-            >
-              <Crown className="h-3.5 w-3.5" />
-              {entitlement.isTrialActive ? 'View Plus' : 'Upgrade to Plus'}
-            </button>
-          </div>
-        )}
 
+        <div className="row mb-5 justify-between">
+          <h1 className="page-title">Discover</h1>
+          <button className="outline-action" onClick={()=>navigate(profile?'/profile':'/onboarding')}>Edit my goals</button>
+        </div>
+        {previewMode && <p className="mb-4 text-sm muted">Preview · These profiles are fictional. Try a practice chat or set a weekly goal.</p>}
         {/* Top Filter Controls Bar */}
         <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
           <button
@@ -390,14 +362,14 @@ export function DiscoverPage() {
             }}
             className={`inline-flex min-h-[40px] items-center gap-2 rounded-full border px-4 text-xs font-medium transition ${
               activeFiltersCount > 0 || filtersOpen
-                ? 'border-[#B9A4FA] bg-[#B9A4FA]/15 text-[#7C5DFA] dark:text-[#D5C9FC]'
-                : 'border-black/10 text-[#5A5B70] hover:border-[#B9A4FA]/40 dark:border-white/15 dark:text-[#85869C]'
+                ? 'border-[#924329]/40 bg-[#924329]/12 text-[#924329] dark:border-[#FF997C]/50 dark:bg-[#FF997C]/15 dark:text-[#FFD0BC]'
+                : 'border-[#924329]/15 bg-white/50 text-[#595551] hover:border-[#FF997C]/50 dark:border-[#DED2C7]/18 dark:bg-[#1F2A39]/55 dark:text-[#C2C9D0]'
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
             <span>Filters</span>
             {activeFiltersCount > 0 && (
-              <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#B9A4FA] px-1.5 text-[11px] font-semibold tabular-nums text-[#10111A]">
+              <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#FF997C] px-1.5 text-[11px] font-semibold tabular-nums text-[#202527]">
                 {activeFiltersCount}
               </span>
             )}
@@ -409,7 +381,7 @@ export function DiscoverPage() {
                 type="button"
                 disabled={resettingSkipped || loading}
                 onClick={() => void handleReviewSkipped()}
-                className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-[#7C5DFA] hover:underline disabled:opacity-50 dark:text-[#D5C9FC]"
+                className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-[#924329] hover:underline disabled:opacity-50 dark:text-[#FF997C]"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 {resettingSkipped
@@ -421,7 +393,7 @@ export function DiscoverPage() {
               <button
                 type="button"
                 onClick={handleClearFilters}
-                className="inline-flex min-h-[36px] items-center gap-1 text-xs font-medium text-[#5A5B70] hover:text-[#10111A] dark:text-[#85869C] dark:hover:text-[#F4EFFF]"
+                className="inline-flex min-h-[36px] items-center gap-1 text-xs font-medium text-[#595551] hover:text-[#202527] dark:text-[#C2C9D0] dark:hover:text-[#FFF7EA]"
               >
                 <X className="h-3.5 w-3.5" />
                 Clear filters
@@ -434,18 +406,12 @@ export function DiscoverPage() {
         {filtersOpen && (
           <form
             onSubmit={handleApplyFilters}
-            className="glass-panel mb-6 space-y-4 rounded-3xl border border-[#B9A4FA]/25 p-5"
+            className="glass-panel mb-6 space-y-4 rounded-3xl border border-[#924329]/18 p-5 dark:border-[#DED2C7]/18"
           >
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   <span>Gender</span>
-                  {!canUsePremiumFilters && (
-                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#7C5DFA] dark:text-[#D5C9FC]">
-                      <Lock className="h-3 w-3" />
-                      Plus
-                    </span>
-                  )}
                 </label>
                 <select
                   value={draftFilters.gender ?? ''}
@@ -457,7 +423,7 @@ export function DiscoverPage() {
                         : undefined,
                     }))
                   }
-                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="">Any gender</option>
                   <option value="female">Female</option>
@@ -467,14 +433,8 @@ export function DiscoverPage() {
               </div>
 
               <div>
-                <label className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   <span>Country</span>
-                  {!canUsePremiumFilters && (
-                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#7C5DFA] dark:text-[#D5C9FC]">
-                      <Lock className="h-3 w-3" />
-                      Plus
-                    </span>
-                  )}
                 </label>
                 <select
                   value={draftFilters.country ?? ''}
@@ -485,7 +445,7 @@ export function DiscoverPage() {
                       state: undefined,
                     }))
                   }
-                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="">Anywhere in the world</option>
                   {COUNTRIES_AND_STATES.map((c) => (
@@ -498,11 +458,8 @@ export function DiscoverPage() {
 
               <div>
                 <div className="flex items-center justify-between gap-2">
-                  <label className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                  <label className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                     <span>State / Region</span>
-                    {!canUsePremiumFilters && (
-                      <Lock className="h-3 w-3 text-[#7C5DFA] dark:text-[#D5C9FC]" />
-                    )}
                   </label>
                   {suggestedCountry && (
                     <button
@@ -514,7 +471,7 @@ export function DiscoverPage() {
                           state: suggestedState || undefined,
                         }))
                       }
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#7C5DFA] hover:underline dark:text-[#D5C9FC]"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#924329] hover:underline dark:text-[#FF997C]"
                     >
                       <MapPin className="h-3 w-3" />
                       Near my region
@@ -530,7 +487,7 @@ export function DiscoverPage() {
                         state: e.target.value || undefined,
                       }))
                     }
-                    className="mt-1.5 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                    className="mt-1.5 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                   >
                     <option value="">Any state / region</option>
                     {draftStates.map((st) => (
@@ -555,13 +512,13 @@ export function DiscoverPage() {
                         ? 'Enter state / region'
                         : 'Select country or type region'
                     }
-                    className="mt-1.5 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                    className="mt-1.5 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]"
                   />
                 )}
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Role / Status
                 </label>
                 <select
@@ -574,7 +531,7 @@ export function DiscoverPage() {
                         : undefined,
                     }))
                   }
-                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="">Anyone (Student, Worker...)</option>
                   <option value="student">Student</option>
@@ -585,7 +542,7 @@ export function DiscoverPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Commitment Pace
                 </label>
                 <select
@@ -598,7 +555,7 @@ export function DiscoverPage() {
                         : undefined,
                     }))
                   }
-                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="">Any pace</option>
                   <option value="casual">Casual check-ins</option>
@@ -608,7 +565,7 @@ export function DiscoverPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Availability
                 </label>
                 <select
@@ -621,7 +578,7 @@ export function DiscoverPage() {
                         : undefined,
                     }))
                   }
-                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="">Any schedule</option>
                   <option value="flexible">Flexible</option>
@@ -632,7 +589,7 @@ export function DiscoverPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Looking For
                 </label>
                 <select
@@ -643,7 +600,7 @@ export function DiscoverPage() {
                       lookingFor: e.target.value || undefined,
                     }))
                   }
-                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] dark:border-white/10 dark:bg-[#171928] dark:text-[#F4EFFF]"
+                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-[#1F2A39] dark:text-[#FFF7EA]"
                 >
                   <option value="">Anyone compatible</option>
                   {CONNECTION_PREFERENCES.map((pref) => (
@@ -655,7 +612,7 @@ export function DiscoverPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Interest Focus
                 </label>
                 <input
@@ -668,8 +625,8 @@ export function DiscoverPage() {
                       interest: e.target.value,
                     }))
                   }
-                  placeholder="e.g. AI, Startups, Design"
-                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-black/10 bg-black/5 px-3 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+                  placeholder="e.g. Technology, Startups, Design"
+                  className="mt-1.5 min-h-[42px] w-full rounded-xl border border-[#924329]/15 bg-[#FFFBF5]/85 px-3 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]"
                 />
               </div>
             </div>
@@ -678,13 +635,13 @@ export function DiscoverPage() {
               <button
                 type="button"
                 onClick={() => setFiltersOpen(false)}
-                className="min-h-[40px] rounded-full border border-black/10 px-4 text-xs font-medium text-[#5A5B70] dark:border-white/15 dark:text-[#85869C]"
+                className="min-h-[40px] rounded-full border border-[#924329]/15 px-4 text-xs font-medium text-[#595551] hover:text-[#202527] dark:border-[#DED2C7]/18 dark:text-[#C2C9D0] dark:hover:text-[#FFF7EA]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="min-h-[40px] rounded-full bg-[#B9A4FA] px-5 text-xs font-semibold text-[#10111A] hover:bg-[#D5C9FC]"
+                className="min-h-[40px] rounded-full bg-[#D74729] px-5 text-xs font-semibold text-white hover:bg-[#BD3920]"
               >
                 Apply Filters
               </button>
@@ -693,23 +650,23 @@ export function DiscoverPage() {
         )}
 
         {loading ? (
-          <div className="glass-panel animate-pulse rounded-3xl border border-black/10 p-8 dark:border-white/10">
-            <div className="mx-auto h-24 w-24 rounded-full bg-black/10 dark:bg-white/10" />
-            <div className="mx-auto mt-5 h-6 w-40 rounded-full bg-black/10 dark:bg-white/10" />
-            <div className="mt-6 h-24 rounded-2xl bg-black/10 dark:bg-white/10" />
-            <div className="mt-4 h-20 rounded-2xl bg-black/10 dark:bg-white/10" />
+          <div className="glass-panel animate-pulse rounded-3xl border border-[#924329]/14 p-8 dark:border-[#DED2C7]/14">
+            <div className="mx-auto h-24 w-24 rounded-full bg-[#924329]/12 dark:bg-white/10" />
+            <div className="mx-auto mt-5 h-6 w-40 rounded-full bg-[#924329]/12 dark:bg-white/10" />
+            <div className="mt-6 h-24 rounded-2xl bg-[#924329]/10 dark:bg-white/10" />
+            <div className="mt-4 h-20 rounded-2xl bg-[#924329]/10 dark:bg-white/10" />
           </div>
         ) : sentSuccess ? (
           <motion.div
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
-            className="glass-panel rounded-3xl border border-[#B9A4FA]/25 p-8 text-center"
+            className="glass-panel rounded-3xl border border-[#FF997C]/35 p-8 text-center"
           >
-            <CheckCircle2 className="mx-auto h-12 w-12 text-[#B9A4FA]" />
-            <h2 className="mt-4 text-2xl font-semibold text-[#10111A] dark:text-[#F4EFFF]">
+            <CheckCircle2 className="mx-auto h-12 w-12 text-[#924329] dark:text-[#7ED4B4]" />
+            <h2 className="mt-4 text-2xl font-semibold text-[#202527] dark:text-[#FFF7EA]">
               {sentSuccess}
             </h2>
-            <p className="mt-2 text-sm text-[#5A5B70] dark:text-[#85869C]">
+            <p className="mt-2 text-sm text-[#595551] dark:text-[#C2C9D0]">
               {acceptedConv
                 ? 'Jump straight into your private conversation whenever you are ready.'
                 : "We'll notify you as soon as they accept so you can start a private conversation."}
@@ -719,7 +676,7 @@ export function DiscoverPage() {
                 <button
                   type="button"
                   onClick={() => navigate(`/messages?c=${encodeURIComponent(acceptedConv.conversationId)}`)}
-                  className="min-h-[46px] rounded-full bg-[#B9A4FA] px-6 text-sm font-semibold text-[#10111A] hover:bg-[#D5C9FC]"
+                  className="min-h-[46px] rounded-full bg-[#D74729] px-6 text-sm font-semibold text-white shadow-sm hover:bg-[#BD3920]"
                 >
                   Message {acceptedConv.name}
                 </button>
@@ -732,8 +689,8 @@ export function DiscoverPage() {
                 }}
                 className={`min-h-[46px] rounded-full px-6 text-sm ${
                   acceptedConv
-                    ? 'border border-black/10 font-medium text-[#5A5B70] dark:border-white/15 dark:text-[#F4EFFF]'
-                    : 'bg-[#B9A4FA] font-semibold text-[#10111A] hover:bg-[#D5C9FC]'
+                    ? 'border border-[#924329]/18 font-medium text-[#595551] dark:border-[#DED2C7]/18 dark:text-[#FFF7EA]'
+                    : 'bg-[#FF997C] font-semibold text-[#202527] shadow-winter-glow hover:bg-[#FFD0BC]'
                 }`}
               >
                 Discover Someone Else
@@ -741,46 +698,9 @@ export function DiscoverPage() {
               <button
                 type="button"
                 onClick={() => navigate('/connections')}
-                className="min-h-[46px] rounded-full border border-black/10 px-6 text-sm font-medium text-[#5A5B70] dark:border-white/15 dark:text-[#F4EFFF]"
+                className="min-h-[46px] rounded-full border border-[#924329]/18 px-6 text-sm font-medium text-[#595551] dark:border-[#DED2C7]/18 dark:text-[#FFF7EA]"
               >
                 View Connections
-              </button>
-            </div>
-          </motion.div>
-        ) : upgradePrompt ? (
-          <motion.div
-            initial={{ opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            className="glass-panel rounded-3xl border border-[#B9A4FA]/30 p-8 text-center sm:p-10"
-          >
-            <Crown className="mx-auto h-10 w-10 text-[#7C5DFA] dark:text-[#B9A4FA]" />
-            <h2 className="mt-4 text-2xl font-semibold text-[#10111A] dark:text-[#F4EFFF]">
-              Unlock Gender &amp; Location Filters
-            </h2>
-            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[#5A5B70] dark:text-[#85869C]">
-              {upgradePrompt.message}
-              {upgradePrompt.teaserCount > 0 && (
-                <span className="mt-2 block font-medium text-[#7C5DFA] dark:text-[#D5C9FC]">
-                  {upgradePrompt.teaserCount} matching{' '}
-                  {upgradePrompt.teaserCount === 1 ? 'person fits' : 'people fit'} these filters right now.
-                </span>
-              )}
-            </p>
-            <div className="mt-7 flex flex-wrap justify-center gap-3">
-              <button
-                type="button"
-                onClick={() => navigate('/plus')}
-                className="inline-flex min-h-[46px] items-center gap-2 rounded-full bg-[#B9A4FA] px-6 text-sm font-semibold text-[#10111A] hover:bg-[#D5C9FC]"
-              >
-                <Crown className="h-4 w-4" />
-                Explore FindOne Plus
-              </button>
-              <button
-                type="button"
-                onClick={handleClearPremiumFilters}
-                className="inline-flex min-h-[46px] items-center gap-2 rounded-full border border-black/15 px-6 text-sm font-medium text-[#5A5B70] dark:border-white/15 dark:text-[#F4EFFF]"
-              >
-                Continue Free Without Location/Gender Filters
               </button>
             </div>
           </motion.div>
@@ -788,13 +708,13 @@ export function DiscoverPage() {
           <motion.div
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
-            className="glass-panel rounded-3xl border border-black/10 p-8 text-center dark:border-white/10 sm:p-10"
+            className="glass-panel rounded-3xl border border-[#924329]/15 p-8 text-center dark:border-[#DED2C7]/15 sm:p-10"
           >
-            <Compass className="mx-auto h-10 w-10 text-[#B9A4FA]" />
-            <h2 className="mt-4 text-2xl font-semibold text-[#10111A] dark:text-[#F4EFFF]">
+            <Compass className="mx-auto h-10 w-10 text-[#924329] dark:text-[#FF997C]" />
+            <h2 className="mt-4 text-2xl font-semibold text-[#202527] dark:text-[#FFF7EA]">
               {activeFiltersCount > 0 ? 'No matches fit these filters' : 'No new matches right now'}
             </h2>
-            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[#5A5B70] dark:text-[#85869C]">
+            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[#595551] dark:text-[#C2C9D0]">
               {error ||
                 (totalSkippedCount > 0
                   ? 'Review profiles you skipped earlier or adjust your filters to see more people.'
@@ -802,6 +722,7 @@ export function DiscoverPage() {
                     ? 'Try clearing your filters to see more people.'
                     : 'Check back soon as new people join.')}
             </p>
+            <button className="action mt-5" onClick={()=>void loadNextMatch()}>Search again</button>
             {(totalSkippedCount > 0 || activeFiltersCount > 0) && (
               <div className="mt-7 flex flex-wrap justify-center gap-3">
                 {totalSkippedCount > 0 && (
@@ -809,7 +730,7 @@ export function DiscoverPage() {
                     type="button"
                     disabled={resettingSkipped}
                     onClick={() => void handleReviewSkipped()}
-                    className="inline-flex min-h-[46px] items-center gap-2 rounded-full bg-[#B9A4FA] px-6 text-sm font-semibold text-[#10111A] hover:bg-[#D5C9FC]"
+                    className="inline-flex min-h-[46px] items-center gap-2 rounded-full bg-[#D74729] px-6 text-sm font-semibold text-white shadow-sm hover:bg-[#BD3920]"
                   >
                     <RotateCcw className="h-4 w-4" />
                     {resettingSkipped
@@ -821,7 +742,7 @@ export function DiscoverPage() {
                   <button
                     type="button"
                     onClick={handleClearFilters}
-                    className="inline-flex min-h-[46px] items-center gap-2 rounded-full border border-black/10 px-6 text-sm font-medium text-[#5A5B70] dark:border-white/15 dark:text-[#F4EFFF]"
+                    className="inline-flex min-h-[46px] items-center gap-2 rounded-full border border-[#924329]/15 px-6 text-sm font-medium text-[#595551] dark:border-[#DED2C7]/18 dark:text-[#FFF7EA]"
                   >
                     Clear Filters
                   </button>
@@ -835,10 +756,10 @@ export function DiscoverPage() {
             initial={{ opacity: 0, y: 18 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-            className="glass-panel rounded-3xl border border-black/10 p-6 shadow-xl dark:border-white/10 sm:p-10"
+            className="match-card paper"
           >
             {error && (
-              <div className="mb-5 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+              <div className="mb-5 rounded-2xl border border-[#C94A5A]/35 bg-[#C94A5A]/12 px-4 py-3 text-xs text-rose-800 dark:text-rose-200">
                 {error}
               </div>
             )}
@@ -848,16 +769,16 @@ export function DiscoverPage() {
               <GeneratedAvatar
                 name={match.displayName}
                 avatarUrl={match.avatarUrl}
-                size="xl"
+                size="lg"
               />
-              <h1 className="mt-4 text-2xl font-semibold tracking-tight text-[#10111A] dark:text-[#F4EFFF] sm:text-3xl">
+              <h2 className="page-title">
                 {match.displayName}
-              </h1>
+              </h2>
 
               {(match.activeToday || metaItems.length > 0 || (match.regionVerified && matchLocation)) && (
-                <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-[#5A5B70] dark:text-[#85869C]">
+                <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-[#595551] dark:text-[#C2C9D0]">
                   {match.activeToday && (
-                    <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-[#7ED4B4]">
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                       Active today
                     </span>
@@ -871,7 +792,7 @@ export function DiscoverPage() {
                   {match.regionVerified && matchLocation && (
                     <>
                       {(match.activeToday || metaItems.length > 0) && <span aria-hidden="true">·</span>}
-                      <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-300">
+                      <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-[#7ED4B4]">
                         <ShieldCheck className="h-3.5 w-3.5" />
                         Region verified
                       </span>
@@ -885,7 +806,7 @@ export function DiscoverPage() {
                   {match.connectionPreferences.map((pref) => (
                     <span
                       key={pref}
-                      className="rounded-full border border-[#B9A4FA]/25 bg-[#B9A4FA]/10 px-3 py-1 text-xs font-medium text-[#7C5DFA] dark:text-[#D5C9FC]"
+                      className="rounded-full border border-[#924329]/20 bg-[#924329]/10 px-3 py-1 text-xs font-medium text-[#924329] dark:border-[#FF997C]/30 dark:bg-[#FF997C]/12 dark:text-[#FFD0BC]"
                     >
                       {pref}
                     </span>
@@ -895,12 +816,12 @@ export function DiscoverPage() {
             </div>
 
             {/* Why you two might connect */}
-            <div className="mt-7 rounded-2xl border border-[#B9A4FA]/25 bg-[#B9A4FA]/10 p-5">
-              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#7C5DFA] dark:text-[#B9A4FA]">
+            <div className="mt-7 rounded-2xl border border-[#FF997C]/35 bg-[#FF997C]/10 p-5">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#A13B22] dark:text-[#FF997C]">
                 <Sparkles className="h-4 w-4" />
                 Why you two might connect
               </div>
-              <p className="mt-2 text-sm leading-relaxed text-[#10111A] dark:text-[#F4EFFF]">
+              <p className="mt-2 text-sm leading-relaxed text-[#202527] dark:text-[#FFF7EA]">
                 {match.whyConnect}
               </p>
             </div>
@@ -908,20 +829,20 @@ export function DiscoverPage() {
             {/* Goals and Ambitions */}
             <div className="mt-6 space-y-5">
               <div>
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                   Goals &amp; Ambitions
                 </h2>
-                <p className="mt-2 text-base leading-relaxed text-[#10111A] dark:text-[#F4EFFF]">
+                <p className="mt-2 text-base leading-relaxed text-[#202527] dark:text-[#FFF7EA]">
                   {match.goalsText}
                 </p>
               </div>
 
               {match.experienceText && (
                 <div>
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                     Current Experience
                   </h2>
-                  <p className="mt-2 text-sm leading-relaxed text-[#5A5B70] dark:text-[#85869C]">
+                  <p className="mt-2 text-sm leading-relaxed text-[#595551] dark:text-[#C2C9D0]">
                     {match.experienceText}
                   </p>
                 </div>
@@ -930,27 +851,27 @@ export function DiscoverPage() {
               {/* Profile Prompt Icebreakers */}
               {match.profilePrompts && match.profilePrompts.length > 0 && (
                 <div>
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                     Icebreakers
                   </h2>
                   <div className="mt-2.5 grid gap-3 sm:grid-cols-2">
                     {match.profilePrompts.map((prompt) => (
                       <div
                         key={prompt.question}
-                        className="flex flex-col justify-between rounded-2xl border border-black/10 bg-black/[0.03] p-4 dark:border-white/10 dark:bg-white/[0.03]"
+                        className="flex flex-col justify-between rounded-2xl border border-[#924329]/12 bg-[#FFFBF5]/65 p-4 dark:border-[#DED2C7]/12 dark:bg-[#1F2A39]/60"
                       >
                         <div>
-                          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#7C5DFA] dark:text-[#B9A4FA]">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#924329] dark:text-[#FF997C]">
                             {prompt.question}
                           </p>
-                          <p className="mt-1.5 text-sm leading-relaxed text-[#10111A] dark:text-[#F4EFFF]">
+                          <p className="mt-1.5 text-sm leading-relaxed text-[#202527] dark:text-[#FFF7EA]">
                             &ldquo;{prompt.answer}&rdquo;
                           </p>
                         </div>
                         <button
                           type="button"
                           onClick={() => handleConnectClick(prompt)}
-                          className="mt-3 inline-flex items-center gap-1.5 self-start text-xs font-medium text-[#7C5DFA] hover:underline dark:text-[#D5C9FC]"
+                          className="mt-3 inline-flex items-center gap-1.5 self-start text-xs font-medium text-[#924329] hover:underline dark:text-[#FF997C]"
                         >
                           <MessageSquareQuote className="h-3.5 w-3.5" />
                           Reply to this prompt
@@ -963,7 +884,7 @@ export function DiscoverPage() {
 
               {(match.sharedInterests.length > 0 || match.interests.length > 0) && (
                 <div>
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[#5A5B70] dark:text-[#85869C]">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[#595551] dark:text-[#C2C9D0]">
                     {match.sharedInterests.length > 0 ? 'Shared Interests' : 'Interests'}
                   </h2>
                   <div className="mt-2.5 flex flex-wrap gap-2">
@@ -973,7 +894,7 @@ export function DiscoverPage() {
                     ).map((interest) => (
                       <span
                         key={interest}
-                        className="rounded-full bg-black/5 px-3.5 py-1.5 text-xs font-medium text-[#10111A] dark:bg-white/5 dark:text-[#F4EFFF]"
+                        className="rounded-full border border-[#924329]/10 bg-[#FFFBF5]/85 px-3.5 py-1.5 text-xs font-medium text-[#202527] dark:border-[#DED2C7]/10 dark:bg-white/5 dark:text-[#FFF7EA]"
                       >
                         {interest}
                       </span>
@@ -984,19 +905,19 @@ export function DiscoverPage() {
             </div>
 
             {/* Primary Actions */}
-            <div className="mt-9 flex flex-col gap-3 sm:flex-row">
+            <div className="match-actions mt-7 flex flex-col gap-3 sm:flex-row">
               <button
                 type="button"
                 onClick={() => handleConnectClick()}
-                className="inline-flex min-h-[50px] flex-1 items-center justify-center gap-2 rounded-full bg-[#B9A4FA] px-6 text-sm font-semibold text-[#10111A] shadow-glow-sm transition hover:bg-[#D5C9FC]"
+                className="inline-flex min-h-[50px] flex-1 items-center justify-center gap-2 rounded-full bg-[#D74729] px-6 text-sm font-semibold text-white shadow-sm transition hover:bg-[#BD3920]"
               >
                 <HeartHandshake className="h-4 w-4" />
-                Connect with this person
+                {previewMode ? 'Try a practice chat' : 'Connect with this person'}
               </button>
               <button
                 type="button"
                 onClick={handleDiscoverAnother}
-                className="inline-flex min-h-[50px] flex-1 items-center justify-center gap-2 rounded-full border border-black/15 px-6 text-sm font-medium text-[#5A5B70] transition hover:border-[#B9A4FA]/40 hover:text-[#10111A] dark:border-white/15 dark:text-[#85869C] dark:hover:text-[#F4EFFF]"
+                className="inline-flex min-h-[50px] flex-1 items-center justify-center gap-2 rounded-full border border-[#924329]/18 px-6 text-sm font-medium text-[#595551] transition hover:border-[#FF997C]/50 hover:text-[#202527] dark:border-[#DED2C7]/18 dark:text-[#C2C9D0] dark:hover:text-[#FFF7EA]"
               >
                 Discover someone else
                 <ArrowRight className="h-4 w-4" />
@@ -1009,7 +930,7 @@ export function DiscoverPage() {
                   type="button"
                   disabled={resettingSkipped}
                   onClick={() => void handleReviewSkipped()}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-[#5A5B70] hover:text-[#7C5DFA] dark:text-[#85869C] dark:hover:text-[#B9A4FA]"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-[#595551] hover:text-[#924329] dark:text-[#C2C9D0] dark:hover:text-[#FF997C]"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   {resettingSkipped
@@ -1022,6 +943,7 @@ export function DiscoverPage() {
         )}
       </div>
 
+      {practiceOpen && match && <SampleConversation key={match.userId} match={match} intro={introMessage} close={()=>{setPracticeOpen(false);setIntroMessage('');}}/>}
       <AuthModal
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
@@ -1038,12 +960,12 @@ export function DiscoverPage() {
         >
           <form
             onSubmit={handleSendRequest}
-            className="glass-panel w-full max-w-md rounded-3xl border border-[#B9A4FA]/25 p-6 shadow-2xl"
+            className="glass-panel w-full max-w-md rounded-3xl border border-[#924329]/20 p-6 shadow-2xl dark:border-[#DED2C7]/20"
           >
-            <h3 className="text-xl font-semibold text-[#10111A] dark:text-[#F4EFFF]">
+            <h3 className="text-xl font-semibold text-[#202527] dark:text-[#FFF7EA]">
               Connect with {match.displayName}
             </h3>
-            <p className="mt-1.5 text-sm text-[#5A5B70] dark:text-[#85869C]">
+            <p className="mt-1.5 text-sm text-[#595551] dark:text-[#C2C9D0]">
               Add an optional short note introducing yourself.
             </p>
 
@@ -1053,16 +975,20 @@ export function DiscoverPage() {
               value={introMessage}
               onChange={(e) => setIntroMessage(e.target.value)}
               placeholder={`Hi ${match.displayName}, I'd love to connect around our shared ambitions...`}
-              className="mt-4 w-full rounded-2xl border border-black/10 bg-black/5 p-3.5 text-sm text-[#10111A] placeholder-[#85869C] focus:border-[#B9A4FA] focus:outline-none dark:border-white/10 dark:bg-white/5 dark:text-[#F4EFFF]"
+              className="mt-4 w-full rounded-2xl border border-[#924329]/15 bg-[#FFFBF5]/85 p-3.5 text-sm text-[#202527] placeholder-[#595551]/70 focus:border-[#FF997C] focus:outline-none dark:border-[#DED2C7]/15 dark:bg-white/5 dark:text-[#FFF7EA] dark:placeholder-[#C2C9D0]"
             />
 
+            <div className="chips mt-3">
+              <button type="button" onClick={()=>setIntroMessage('Hi '+match.displayName+'! What’s one thing you’d love to finish this week?')}>Ask about their week</button>
+              <button type="button" onClick={()=>setIntroMessage('Hi '+match.displayName+'! Would you be up for a weekly check-in to keep each other on track?')}>Suggest a check-in</button>
+            </div>
             {!profile && (
-              <label className="mt-4 flex cursor-pointer items-start gap-2.5 text-xs text-[#5A5B70] dark:text-[#85869C]">
+              <label className="mt-4 flex cursor-pointer items-start gap-2.5 text-xs text-[#595551] dark:text-[#C2C9D0]">
                 <input
                   type="checkbox"
                   checked={consentChecked}
                   onChange={(e) => setConsentChecked(e.target.checked)}
-                  className="mt-0.5 accent-[#B9A4FA]"
+                  className="mt-0.5 accent-[#924329] dark:accent-[#FF997C]"
                 />
                 <span>
                   Make my profile discoverable so people who share my ambitions can find me too.
@@ -1071,7 +997,7 @@ export function DiscoverPage() {
             )}
 
             {modalError && (
-              <div className="mt-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+              <div className="mt-4 rounded-2xl border border-[#C94A5A]/35 bg-[#C94A5A]/12 px-4 py-3 text-xs text-rose-800 dark:text-rose-200">
                 {modalError}
               </div>
             )}
@@ -1083,14 +1009,14 @@ export function DiscoverPage() {
                   setModalError(null);
                   setConnectModalOpen(false);
                 }}
-                className="min-h-[44px] flex-1 rounded-full border border-black/10 px-4 text-sm font-medium text-[#5A5B70] dark:border-white/10 dark:text-[#85869C]"
+                className="min-h-[44px] flex-1 rounded-full border border-[#924329]/15 px-4 text-sm font-medium text-[#595551] dark:border-[#DED2C7]/18 dark:text-[#C2C9D0]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={sending}
-                className="min-h-[44px] flex-1 rounded-full bg-[#B9A4FA] px-4 text-sm font-semibold text-[#10111A] hover:bg-[#D5C9FC] disabled:opacity-50"
+                className="min-h-[44px] flex-1 rounded-full bg-[#D74729] px-4 text-sm font-semibold text-white hover:bg-[#BD3920] disabled:opacity-50"
               >
                 {sending ? 'Sending...' : 'Send Request'}
               </button>
